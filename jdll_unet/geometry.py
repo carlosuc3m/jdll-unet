@@ -27,6 +27,9 @@ _active_cache_plan: ContextVar[tuple[Any, dict[tuple[str, str], int] | None] | N
 
 
 def source_identity(path: Path) -> str:
+    from jdll_roi import annotation_source
+
+    path=annotation_source(path)
     stat = path.stat()
     return f"{stat.st_dev}:{stat.st_ino}"
 
@@ -80,6 +83,11 @@ def _reader_array_info(reader: Any, file_format: str, role: str) -> tuple[tuple[
 def _array_info(
     path: Path, *, role: str = "image", session: ImageReadSession | None = None
 ) -> tuple[tuple[int, ...], list[str], str]:
+    from jdll_roi import indexed, open_index
+
+    if role == "mask" and indexed(path):
+        shape = open_index(path).shape
+        return shape, ["ZYX"[-len(shape):]], "roi_annotations"
     return (session or current_read_session()).read(
         path, lambda reader, fmt: _reader_array_info(reader, fmt, role), role=role, pixels=False
     )
@@ -176,6 +184,10 @@ class DomainReader:
             self.bytes += array.nbytes
 
     def read(self, path: Path, *, role: str = "image", selection: tuple[slice, ...] | None = None) -> np.ndarray:
+        from jdll_roi import indexed, open_index
+
+        if role == "mask" and indexed(path):
+            return open_index(path).read(selection,self.session.roi_values.get(str(path)))
         stat = path.stat()
         # stat follows symlinks already. Resolving every path component on each
         # crop is unnecessary; inode identity also detects atomic replacements.
@@ -243,6 +255,12 @@ def load_domain_mask(
 ) -> np.ndarray:
     reader = reader or domain_reader()
     preparation = reader.session.annotations
+    from jdll_roi import indexed, open_index
+
+    if indexed(pair.mask):
+        selection = tuple(slice(a, b) for a, b in pair.region) or None
+        array = open_index(pair.mask).read(selection, reader.session.roi_values.get(str(pair.mask)))
+        return array if raw else np.ascontiguousarray(array,dtype=np.int64)
     array = preparation.prepared_mask(pair, dimensions, reader) if preparation is not None and not original else None
     if array is None:
         array = (
@@ -340,8 +358,10 @@ def inspect_pair(pair: ImageMaskPair, *, reader: DomainReader | None = None) -> 
                 raise DataFormatError(f"Non-finite image values or float32 overflow: {pair.image}")
     del image
     preparation = reader.session.annotations
+    from jdll_roi import indexed, open_index
     analysis = (
         preparation.statistics(resolved, None, reader, original=True) if preparation is not None else
+        open_index(pair.mask).statistics(lookup=reader.session.roi_values.get(str(pair.mask))) if indexed(pair.mask) else
         analyze_mask(_normalize_array(reader.read(pair.mask, role="mask"), mask_axes, mask=True), pair.mask)
     )
     resolved = replace(
@@ -361,12 +381,13 @@ def inspect_pair(pair: ImageMaskPair, *, reader: DomainReader | None = None) -> 
 
 
 def case_record(pair: ImageMaskPair) -> dict[str, Any]:
+    from jdll_roi import annotation_source
     return {
         **asdict(pair),
         "image": str(pair.image),
         "mask": str(pair.mask),
         "original_image": str(pair.image.resolve()),
-        "original_mask": str(pair.mask.resolve()),
+        "original_mask": str(annotation_source(pair.mask).resolve()),
         "region": pair.region or tuple((0, size) for size in pair.spatial_shape),
     }
 

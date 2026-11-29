@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from jdll_roi import LabelRegion, MaskAnalysis
 from pathlib import Path
 
 import numpy as np
@@ -12,31 +12,6 @@ from .io import validate_mask_labels
 
 STATISTICS_CHUNK_PIXELS = 1024**2
 _DENSE_LABEL_LIMIT = 65536
-
-
-@dataclass(frozen=True, slots=True)
-class LabelRegion:
-    count: int
-    bounds: tuple[tuple[int, int], ...]
-
-    def touches_border(self, shape: tuple[int, ...]) -> bool:
-        return any(start == 0 or end == size for (start, end), size in zip(self.bounds, shape, strict=True))
-
-
-@dataclass(frozen=True, slots=True)
-class MaskAnalysis:
-    shape: tuple[int, ...]
-    objects: dict[int, LabelRegion]
-    planes: tuple[dict[int, LabelRegion], ...]
-    foreground_indices: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.uint32), compare=False)
-
-    @property
-    def labels(self) -> tuple[int, ...]:
-        return tuple(sorted(self.objects))
-
-    @property
-    def plane_positive_counts(self) -> tuple[int, ...]:
-        return tuple(sum(region.count for region in plane.values()) for plane in self.planes)
 
 
 def _merge(regions: dict[int, LabelRegion], label: int, count: int, bounds: tuple[tuple[int, int], ...]) -> None:

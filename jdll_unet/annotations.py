@@ -277,6 +277,15 @@ class AnnotationPreparation:
         repaired = record is not None and record.labels is not None
         cache = source.prepared if repaired else source.original
         if pair.region not in cache:
+            from jdll_roi import indexed, open_index
+
+            if indexed(pair.mask):
+                from .geometry import domain_reader
+
+                values = (reader or domain_reader()).session.roi_values.get(str(pair.mask))
+                cache[pair.region] = open_index(pair.mask).statistics(pair.region, values)
+                self.remember_labels(pair, dimensions, cache[pair.region].labels)
+                return cache[pair.region]
             if mask is None:
                 mask = load_domain_mask(pair, dimensions, reader, raw=True, original=not repaired)
             cache[pair.region] = analyze_mask(mask, pair.mask)
@@ -338,6 +347,18 @@ class AnnotationPreparation:
         key = self._key(pair, dimensions)
         if key in self.records:
             return self.records[key]
+        from jdll_roi import indexed, open_index
+
+        if indexed(pair.mask):
+            index = open_index(pair.mask)
+            stats = self.statistics(replace(pair, region=()), dimensions, reader, original=True)
+            counts = {label: 1 for label in stats.labels}
+            record = AnnotationRecord(str(index.source), counts, reference=stats, domain_counts={(): counts})
+            record.reference_measure = "equivalent_sphere_diameter" if dimensions == "3d" else "equivalent_diameter"
+            if self.scale_config.object_size_measure == "principal_axes":
+                record.covariances = index.covariances(len(stats.shape) == 3 and dimensions != "3d")
+            self.records[key] = record
+            return record
         resolved_path = str(pair.mask.resolve())
         for stale in [
             old

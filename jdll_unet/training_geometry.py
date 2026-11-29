@@ -143,6 +143,18 @@ def resolve_training_geometry(
     supplied = continuation.pair_lists(cfg.dataset_path, ImageMaskPair) if continuation else None
     discovered = DatasetSplits(*supplied, bool(supplied[1])) if supplied else discover_dataset(cfg.dataset_path)
     dimensions = source_arch.dimensions
+    from .roi_task import configure_roi_task
+
+    roi_task = configure_roi_task(
+        discovered.train,
+        discovered.val,
+        getattr(continuation, "source_root", cfg.dataset_path),
+        session.domain_reader,
+        cfg.task,
+        emit,
+        dimensions,
+        output_dir=cfg.output_dir,
+    )
     scale_options = cfg.instance_scale_normalization
     scale_options.mode = resolve_instance_scale_mode(scale_options.mode, dimensions)
     if scale_options.mode == "downsample_only" and not scale_options.min_effective_scale <= 1 <= scale_options.max_effective_scale:
@@ -261,7 +273,7 @@ def resolve_training_geometry(
         preparation.set_label_convention(train, dimensions)
         if detection is None:
             detection = detect_task_from_pairs(
-                train, cfg.dataset_path, requested_task=cfg.task, dimensions=dimensions, preparation=preparation
+                train, cfg.dataset_path, requested_task=roi_task or cfg.task, dimensions=dimensions, preparation=preparation
             )
         task = str(detection["task"])
         if detection.get("ambiguous") or task not in {"binary_semantic", "multiclass_semantic", "instance_friendly"}:
@@ -481,8 +493,16 @@ def resolve_training_geometry(
             if training and dimensions == "3d" and cfg.skip_empty_patches:
                 target_spacing = cast(tuple[float, float, float], spacing_plan.target_spacing)
                 if not np.allclose(spacings[pair.stem], target_spacing):
-                    resampled = resample_mask(load_domain_mask(pair, raw=True), spacings[pair.stem], target_spacing)
-                    if not np.any(resampled > 0):
+                    if pair.mask.suffix.lower() == ".jroi":
+                        from jdll_roi import open_index
+
+                        positive = open_index(pair.mask).has_resampled_foreground(
+                            pair.region, spacings[pair.stem], target_spacing
+                        )
+                    else:
+                        resampled = resample_mask(load_domain_mask(pair, raw=True), spacings[pair.stem], target_spacing)
+                        positive = np.any(resampled > 0)
+                    if not positive:
                         raise DatasetError(f"{pair.image.name}: no foreground remains after target-spacing resampling")
             case_sampling.append(
                 {

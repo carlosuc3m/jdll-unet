@@ -113,6 +113,7 @@ class ImageReadSession:
         self.notices: set[tuple[tuple[str, str, str], str]] = set()
         self.domain_reader: Any = None
         self.annotations: AnnotationPreparation | None = None
+        self.roi_values = {}
 
     def __getstate__(self) -> dict[str, Any]:
         # DataLoader workers need routing state, not UI callbacks or another pixel cache.

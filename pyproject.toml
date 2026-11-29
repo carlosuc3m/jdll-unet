@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jdll-unet"
-version = "0.1.0"
+version = "0.1.1"
 description = "JDLL-owned lightweight UNet training and inference backend."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -41,7 +41,7 @@ test = ["pytest", "pytest-cov"]
 dev = ["pytest", "pytest-cov", "ruff", "mypy"]
 
 [tool.setuptools.packages.find]
-include = ["jdll_unet*"]
+include = ["jdll_unet*", "jdll_roi"]
 
 [tool.setuptools.package-data]
 jdll_unet = ["py.typed"]

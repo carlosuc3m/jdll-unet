@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jdll-roi"
+version = "0.1.0"
+description = "Indexed pixel-run annotations for JDLL training"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["numpy", "numba"]
+
+[tool.setuptools]
+packages = ["jdll_roi"]
+package-dir = { jdll_roi = "." }

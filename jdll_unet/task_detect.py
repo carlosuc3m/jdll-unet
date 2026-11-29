@@ -225,6 +225,25 @@ def detect_task(config: dict | str | Path) -> dict[str, object]:
         if isinstance(config, dict) and config.get("architecture") is not None
         else None
     )
+    from jdll_roi import indexed
+
+    if (dataset_path / "classes.json").is_file() or any(indexed(p.mask) for p in splits.train + splits.val):
+        from .image_reading import image_reading_session
+        from .geometry import DomainReader
+        from .roi_task import configure_roi_task
+
+        messages = []
+        with image_reading_session() as session:
+            task = configure_roi_task(
+                splits.train,
+                splits.val,
+                dataset_path,
+                DomainReader(session=session),
+                requested,
+                lambda kind, **event: messages.append(event["message"]),
+                dimensions,
+            )
+        return {"task": task, "ambiguous": False, "reason": messages[-1], "score": None}
     return detect_task_from_pairs(
         splits.train + splits.val,
         dataset_path,

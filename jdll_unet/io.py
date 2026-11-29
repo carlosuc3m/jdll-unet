@@ -125,6 +125,14 @@ def discover_dataset(dataset_path: Path | str) -> DatasetSplits:
         raise DatasetError(f"Dataset path must be a directory: {root}")
 
     train_root = root / "train"
+    references = root / "jdll-source-pairs.json"
+    if references.is_file():
+        groups = json.loads(references.read_text(encoding="utf-8"))
+
+        def pairs(split):
+            return [ImageMaskPair(Path(image), Path(mask), Path(image).stem) for image, mask in groups[split]]
+
+        return DatasetSplits(pairs("train"),pairs("val"),bool(groups["val"]))
     val_root = root / "val"
     train_image_dir = _find_alias_folder(train_root, IMAGE_ALIASES)
     train_mask_dir = _find_alias_folder(train_root, MASK_ALIASES)
