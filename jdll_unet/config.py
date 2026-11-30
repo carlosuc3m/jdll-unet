@@ -263,7 +263,7 @@ class TrainingConfig:
     foreground_probability: float | str = AUTO
     skip_empty_images: bool = True
     skip_empty_patches: bool = True
-    empty_patch_fraction: float = 0.0
+    empty_patch_fraction: float | str = AUTO
     empty_patch_max_retries: int = 8
     include_empty_patches_after_max_retries: bool = False
     max_padding_ratio: float = 1.0
@@ -633,7 +633,8 @@ def parse_training_config(
             foreground_probability=_auto_or_float(raw.get("foreground_probability", AUTO), "foreground_probability"),
             skip_empty_images=_coerce_bool(raw.get("skip_empty_images", True), "skip_empty_images"),
             skip_empty_patches=_coerce_bool(raw.get("skip_empty_patches", True), "skip_empty_patches"),
-            empty_patch_fraction=_max_empty_plane_fraction(raw.get("empty_patch_fraction", 0.0), "empty_patch_fraction"),
+            empty_patch_fraction=(AUTO if raw.get("empty_patch_fraction", AUTO) == AUTO else
+                                  _max_empty_plane_fraction(raw["empty_patch_fraction"], "empty_patch_fraction")),
             empty_patch_max_retries=int(raw.get("empty_patch_max_retries", 8)),
             include_empty_patches_after_max_retries=_coerce_bool(
                 raw.get("include_empty_patches_after_max_retries", False),

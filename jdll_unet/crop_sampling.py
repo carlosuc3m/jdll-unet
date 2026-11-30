@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import math
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from .config import AUTO
 from .errors import DatasetError
 from .geometry import padding_extents, stable_seed
 from .label_statistics import MaskAnalysis
+
+
+def empty_patch_slots(count: int, fraction: float | str, epoch: int) -> int:
+    """Auto permits an unrestricted crop once per 20 draws, including across short epochs."""
+    if fraction == AUTO:
+        return ((epoch + 1) * count) // 20 - (epoch * count) // 20
+    return math.ceil(count * float(fraction))
 
 
 @dataclass

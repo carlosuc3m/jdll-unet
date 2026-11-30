@@ -10,7 +10,7 @@ from jdll_unet import dataset as dataset_module
 from jdll_unet.augment import AugmentationConfig, EmptyPatchError, make_augmentation_config, sample_patch
 from jdll_unet.config import parse_training_config
 from jdll_unet.crop_reading import CropArray
-from jdll_unet.crop_sampling import CropSampler
+from jdll_unet.crop_sampling import CropSampler, empty_patch_slots
 from jdll_unet.dataset import JdllSegmentationDataset
 from jdll_unet.errors import ConfigError, DatasetError
 from jdll_unet.geometry import DomainReader, inspect_pair
@@ -78,8 +78,36 @@ def test_quota_rounds_up_and_zero_remains_backward_compatible(tmp_path):
                                    dimensions="3d", sample_count=7, empty_patch_fraction=0.2)
     data.set_epoch(1)
     assert int(data.epoch_empty_flags.sum()) == 2
-    cfg = parse_training_config({"model_name": "x", "dataset_path": tmp_path, "output_dir": tmp_path})
-    assert cfg.empty_patch_fraction == 0
+    request = {"model_name": "x", "dataset_path": tmp_path, "output_dir": tmp_path}
+    assert parse_training_config(request).empty_patch_fraction == "auto"
+    assert parse_training_config(dict(request, empty_patch_fraction=0)).empty_patch_fraction == 0
+
+
+def test_auto_empty_allowance_uses_real_patches_and_tolerates_crowded_fields(tmp_path):
+    assert sum(empty_patch_slots(3, "auto", epoch) for epoch in range(20)) == 3
+    for crowded in (False, True):
+        with image_reading_session():
+            pair, _, mask = make_pair(tmp_path / str(crowded), (64, 64), "YX")
+            mask[:] = 1 if crowded else 0
+            mask[32, 32] = 1
+            tifffile.imwrite(pair.mask, mask, metadata={"axes": "YX"}, photometric="minisblack")
+            pair, _ = inspect_pair(replace(pair, plane_positive_counts=(), label_values=()))
+            data = JdllSegmentationDataset([pair], "binary_semantic", None, None, quiet_config((8, 8)),
+                                           True, sample_count=100)
+            data.set_epoch(0)
+            assert data.epoch_empty_flags.sum() == 5
+            negative = []
+            for i in range(len(data)):
+                _, target = data[i]
+                if not target["semantic"].any():
+                    negative.append(i)
+            assert all(data.epoch_empty_flags[i] for i in negative)
+            assert bool(negative) != crowded
+            spatial = replace(pair, split_origin="spatial_holdout")
+            restricted = JdllSegmentationDataset([spatial], "binary_semantic", None, None, quiet_config((8, 8)),
+                                                 True, sample_count=100)
+            restricted.set_epoch(0)
+            assert not restricted.epoch_empty_flags.any()
 
 
 @pytest.mark.parametrize("axes,shape", [("ZYX", (8, 40, 48)), ("CZYX", (2, 8, 40, 48)),

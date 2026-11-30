@@ -13,7 +13,8 @@ from torch.utils.data import Dataset
 from .annotations import AnnotationPreparation
 from .augment import AugmentationConfig, EmptyPatchError, apply_augmentation, make_augmentation_config
 from .crop_reading import CropArray
-from .crop_sampling import CropSampler
+from .config import AUTO
+from .crop_sampling import CropSampler, empty_patch_slots
 from .errors import DatasetError
 from .geometry import domain_reader, eligible_centers, load_domain_image, load_domain_mask, split_sources, stable_seed
 from .io import ImageMaskPair, fit_normalization, load_mask, normalize_image
@@ -117,7 +118,7 @@ class JdllSegmentationDataset(Dataset):
         max_empty_plane_fraction: float = 0.20,
         defer_photometric: bool = False,
         defer_spatial: bool = False,
-        empty_patch_fraction: float = 0.0,
+        empty_patch_fraction: float | str = AUTO,
     ) -> None:
         self.pairs = pairs
         self.task = task
@@ -139,9 +140,11 @@ class JdllSegmentationDataset(Dataset):
         self.max_empty_plane_fraction = max_empty_plane_fraction
         self.defer_spatial = training and defer_spatial
         self.defer_photometric = defer_photometric or self.defer_spatial
-        if not math.isfinite(empty_patch_fraction) or not 0 <= empty_patch_fraction < 1:
+        if empty_patch_fraction != AUTO and (not math.isfinite(empty_patch_fraction) or not 0 <= empty_patch_fraction < 1):
             raise ValueError("empty_patch_fraction must be finite and in [0, 1)")
         self.empty_patch_fraction = empty_patch_fraction if training else 0.0
+        if self.empty_patch_fraction == AUTO and any(p.split_origin == "spatial_holdout" for p in pairs):
+            self.empty_patch_fraction = 0.0
         self.epoch_empty_flags: np.ndarray | None = None
         self._samplers: dict[int, CropSampler] = {}
         self._mask_analyses: dict[int, MaskAnalysis] = {}
@@ -228,7 +231,8 @@ class JdllSegmentationDataset(Dataset):
         self.epoch_indices = rng.choice(pool, size=len(self), replace=True)
         self.epoch_empty_flags = np.zeros(len(self), dtype=bool)
         quota_rng = np.random.default_rng(stable_seed(self.seed, epoch, "empty_patch_quota"))
-        self.epoch_empty_flags[quota_rng.permutation(len(self))[:math.ceil(len(self) * self.empty_patch_fraction)]] = True
+        count = empty_patch_slots(len(self), self.empty_patch_fraction, epoch)
+        self.epoch_empty_flags[quota_rng.permutation(len(self))[:count]] = True
         source_positions: dict[int, list[int]] = {}
         for position, item in enumerate(self.epoch_indices):
             source_positions.setdefault(self.items[int(item)][0], []).append(position)
@@ -405,13 +409,17 @@ class JdllSegmentationDataset(Dataset):
         metadata: dict[str, float] | None = {} if cutout_enabled else None
         cutout_seed = stable_seed(self.seed, self.epoch, f"{index}:cutout") if cutout_enabled else 0
         empty = None
+        unrestricted_crop = False
         if self.training:
             if self.epoch_indices is None:
                 self.set_epoch(self.epoch)
             assert self.epoch_indices is not None
             if self.empty_patch_fraction:
                 assert self.epoch_empty_flags is not None
-                empty = bool(self.epoch_empty_flags[index])
+                if self.empty_patch_fraction == AUTO:
+                    unrestricted_crop = bool(self.epoch_empty_flags[index])
+                else:
+                    empty = bool(self.epoch_empty_flags[index])
             index = int(self.epoch_indices[index])
         else:
             index %= len(self.items)
@@ -425,6 +433,8 @@ class JdllSegmentationDataset(Dataset):
             candidates.extend(int(i) for i in rng.permutation(self._eligible_items)[: self.augmentation.empty_patch_max_retries])
         loaded = {}
         cfg = replace(self.augmentation, skip_empty_patches=not empty) if empty is not None else self.augmentation
+        if unrestricted_crop:
+            cfg = replace(cfg, skip_empty_patches=False, foreground_oversampling=False)
         require_background = empty is False and self.task == "instance_friendly"
         for item_index in candidates:
             if item_index not in loaded:
@@ -557,7 +567,7 @@ def make_dataset(
     max_empty_plane_fraction: float = 0.20,
     defer_photometric: bool = False,
     defer_spatial: bool = False,
-    empty_patch_fraction: float = 0.0,
+    empty_patch_fraction: float | str = AUTO,
 ) -> JdllSegmentationDataset:
     aug = make_augmentation_config(
         profile=profile,
