@@ -76,6 +76,9 @@ class PlannedValidationDataset(Dataset):
                     raise DatasetError("Validation instance scale requires an object size")
                 crop = instance_crop_shape(base.augmentation, base_shape, size)
                 shape = tuple(max(1, round(n * p / c)) for n, p, c in zip(base_shape, self.patch, crop, strict=True))
+            elif base.pairs[pair].stem in base.semantic_scales:
+                factors = base.semantic_scales[base.pairs[pair].stem]
+                shape = tuple(max(1, round(n * s)) for n, s in zip(base_shape, factors, strict=True))
             padding_extents(shape, self.patch, base.augmentation.max_padding_ratio)
             counts = tuple(1 + max(0, n - p) // p for n, p in zip(shape, self.patch, strict=True))
             self.domains.append(ValidationDomain(item, pair, base_shape, shape, counts, self.patch, (0,) * len(shape)))
@@ -149,6 +152,8 @@ class PlannedValidationDataset(Dataset):
         if self.base.augmentation.instance_scale_enabled and self.base.augmentation.instance_scale_mode != "canonical":
             scale_policy["instance_scale_mode"] = self.base.augmentation.instance_scale_mode
         value["scale_policy"] = scale_policy
+        if self.base.semantic_scales:
+            value["semantic_scales"] = self.base.semantic_scales
         preparation = self.base.reader.session.annotations
         value["repair_disconnected_instances"] = preparation.config.repair_disconnected_instances if preparation else None
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()

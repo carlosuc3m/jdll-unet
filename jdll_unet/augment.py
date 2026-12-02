@@ -33,6 +33,7 @@ class AugmentationConfig:
     empty_patch_max_retries: int = 8
     include_empty_patches_after_max_retries: bool = False
     instance_scale_enabled: bool = False
+    nominal_scale: float | None = None
     target_object_diameter_px: float = 0.0
     training_scale_jitter: tuple[float, float] = (0.5, 2.0)
     min_effective_scale: float = 0.25
@@ -178,7 +179,11 @@ def sample_patch(
             for start, pad, length, patch in zip(starts, pads, mask.shape, patch_size, strict=True)
         )
         real_mask = mask[source_slices]
-        positive = bool(np.any(real_mask))
+        if getattr(sampler, "held", None):
+            permitted = sampler.validity(source_slices)
+            if not np.all(permitted):
+                real_mask = np.where(permitted, real_mask.astype(np.int64, copy=False), -1)
+        positive = bool(np.any(real_mask > 0))
         accepted = (not positive if empty is True else positive if empty is False or skip_empty else True)
         accepted = accepted and (not require_background or bool(np.any(real_mask == 0)))
         if not accepted:
@@ -210,10 +215,13 @@ def instance_crop_shape(cfg: AugmentationConfig, shape: tuple[int, ...], object_
     """Resolve nominal/jittered crop geometry with the shared padding safeguard."""
     if object_size <= 0:
         raise ValueError("A positive object diameter estimate is required for instance scale normalization")
-    scale = instance_scale_factor(
-        cfg.target_object_diameter_px, object_size, mode=cfg.instance_scale_mode,
-        jitter=jitter, min_scale=cfg.min_effective_scale, max_scale=cfg.max_effective_scale,
-    )
+    if cfg.nominal_scale is None:
+        scale = instance_scale_factor(
+            cfg.target_object_diameter_px, object_size, mode=cfg.instance_scale_mode,
+            jitter=jitter, min_scale=cfg.min_effective_scale, max_scale=cfg.max_effective_scale,
+        )
+    else:
+        scale = float(np.clip(cfg.nominal_scale * jitter, cfg.min_effective_scale, cfg.max_effective_scale))
     return _scaled_crop_shape(cfg, shape, scale)
 
 
@@ -398,6 +406,7 @@ def apply_augmentation(
     empty: bool | None = None,
     require_background: bool = False,
     metadata: dict[str, float] | None = None,
+    semantic_scale: tuple[float, ...] | None = None,
 ) -> tuple[np.ndarray, ...]:
     if image_plan is not None and (not training or not defer_photometric):
         raise ValueError("Deferred spatial images require training with deferred photometric augmentation")
@@ -405,12 +414,15 @@ def apply_augmentation(
     if metadata is not None:
         metadata["object_diameter_px"] = object_diameter_px or 0.25 * min(cfg.patch_size)
     volume_jitter = training and mask.ndim == 3 and cfg.jitter_distribution == "log_uniform_mixture"
-    if cfg.instance_scale_enabled or volume_jitter:
+    semantic_resize = semantic_scale is not None and any(s != 1 for s in semantic_scale)
+    if cfg.instance_scale_enabled or volume_jitter or semantic_resize:
         if cfg.instance_scale_enabled and (object_diameter_px is None or object_diameter_px <= 0):
             raise ValueError("A positive object diameter estimate is required for instance scale normalization")
-        jitter = sample_scale_jitter(cfg, rng) if training else 1.0
+        jitter = sample_scale_jitter(cfg, rng) if training and (cfg.instance_scale_enabled or volume_jitter) else 1.0
         if cfg.instance_scale_enabled:
             source_patch_size = instance_crop_shape(cfg, tuple(mask.shape), cast(float, object_diameter_px), jitter)
+        elif semantic_resize:
+            source_patch_size = tuple(max(1, round(p / (s * jitter))) for p, s in zip(cfg.patch_size, semantic_scale, strict=True))
         else:
             source_patch_size = _scaled_crop_shape(cfg, tuple(mask.shape),
                                                    float(np.clip(jitter, cfg.min_effective_scale, cfg.max_effective_scale)))
@@ -507,6 +519,12 @@ def apply_augmentation(
         image = _low_resolution(image, rng, spacing, image_plan, tuple(mask.shape))
     if cfg.elastic_probability > 0 and rng.random() < cfg.elastic_probability:
         image, mask, validity = _elastic_deform(image, mask, rng, spacing, validity, cfg.max_padding_ratio, image_plan)
+    if getattr(sampler, "held", None):
+        held = (mask < 0) & validity
+        if 10 * np.count_nonzero(held) > np.count_nonzero(validity):
+            raise EmptyPatchError("Transformed crop exceeds ten percent validation contact")
+        validity &= mask >= 0
+        mask = np.maximum(mask, 0)
     if not np.any(validity):
         raise EmptyPatchError("Transform left no real supervised support")
     if return_validity and cfg.skip_empty_patches and not np.any(mask[validity] > 0):

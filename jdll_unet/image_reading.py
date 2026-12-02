@@ -72,6 +72,7 @@ def decode_pixels(reader: Any, file_format: str, role: str, *, memmap: bool = Fa
 def decode_region(
     reader: Any, file_format: str, role: str, selection: tuple[slice, ...], *,
     on_full_decode: Callable[[np.ndarray], None] | None = None,
+    blocks=None,
 ) -> np.ndarray:
     """Decode intersecting TIFF strips/tiles when Zarr is available; otherwise use the regular reader."""
     if file_format == "NPY":
@@ -97,7 +98,7 @@ def decode_region(
                               RuntimeWarning, stacklevel=2)
             else:
                 try:
-                    return np.asarray(array[selection])
+                    return blocks(array,selection) if blocks is not None else np.asarray(array[selection])
                 finally:
                     store.close()
     array = decode_pixels(reader, file_format, role)
@@ -191,9 +192,10 @@ class ImageReadSession:
     def region(
         self, path: Path | str, selection: tuple[slice, ...], *, role: str = "image",
         on_full_decode: Callable[[np.ndarray], None] | None = None,
+        blocks=None,
     ) -> np.ndarray:
         return self.read(path, lambda reader, fmt: decode_region(
-            reader, fmt, role, selection, on_full_decode=on_full_decode), role=role)
+            reader, fmt, role, selection, on_full_decode=on_full_decode,blocks=blocks), role=role)
 
 
 _active_session: ContextVar[ImageReadSession | None] = ContextVar("image_read_session", default=None)
@@ -201,6 +203,10 @@ _active_session: ContextVar[ImageReadSession | None] = ContextVar("image_read_se
 
 def current_read_session() -> ImageReadSession:
     return _active_session.get() or ImageReadSession()
+
+
+def active_read_session() -> ImageReadSession | None:
+    return _active_session.get()
 
 
 @contextmanager
@@ -211,6 +217,8 @@ def image_reading_session(emit: Callable[..., Any] | None = None) -> Iterator[Im
         yield session
     finally:
         try:
+            if session.domain_reader is not None and hasattr(session.domain_reader,"close"):
+                session.domain_reader.close()
             session.domain_reader = None
             if session.annotations is not None:
                 session.annotations.close()

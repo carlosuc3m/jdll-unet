@@ -129,6 +129,7 @@ class JdllSegmentationDataset(Dataset):
         self.dimensions = dimensions
         self.seed = seed
         self.instance_sizes = instance_sizes or {}
+        self.semantic_scales = {}
         self.fallback_instance_size = fallback_instance_size
         self.context_slices = context_slices
         self.context_stride_policy = context_stride_policy
@@ -182,6 +183,20 @@ class JdllSegmentationDataset(Dataset):
                 self.items.append((pair_index, None))
         for index, (pair_index, _z) in enumerate(self.items):
             self._source_items.setdefault(pair_index, []).append(index)
+
+    def use_windows(self, anchors, held, by_stem):
+        self.windows = list(anchors)
+        self.held_windows = held
+        self.items = []
+        self._source_items.clear()
+        self._samplers.clear()
+        sources = {by_stem[p.stem]:i for i,p in enumerate(self.pairs)}
+        for anchor in anchors:
+            i = sources[anchor.source]
+            self._source_items.setdefault(i, []).append(len(self.items))
+            self.items.append((i, anchor.plane))
+        self.semantic_scales = {}
+        self.augmentation.nominal_scale = 1.
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
@@ -296,6 +311,11 @@ class JdllSegmentationDataset(Dataset):
                               context_stride=stride, resampled_shape=shape)
             crop_mask = CropArray(pair, self.reader, mask=True, original_mask=self.task != "instance_friendly",
                              center_z=center_z, resampled_shape=shape)
+            if hasattr(self, "windows"):
+                from .window_sampling import ModelGridArray
+                grid = self.windows[item_index].shape
+                crop_image = ModelGridArray(replace(crop_image, resampled_shape=pair.domain_shape), grid, mask=False)
+                crop_mask = ModelGridArray(replace(crop_mask, resampled_shape=pair.domain_shape), grid, mask=True)
             return pair, crop_image, crop_mask, None, self.task == "instance_friendly"
         image = load_domain_image(pair, dimensions=self.dimensions, reader=self.reader, raw=True)
         mask = load_domain_mask(
@@ -389,6 +409,12 @@ class JdllSegmentationDataset(Dataset):
         if item_index not in self._samplers:
             pair_index, center_z = self.items[item_index]
             pair = self.pairs[pair_index]
+            if hasattr(self, "windows"):
+                from .window_sampling import WindowSampler
+                anchor = self.windows[item_index]
+                self._samplers[item_index] = WindowSampler(anchor, self.held_windows,
+                    pair.domain_shape[-len(anchor.patch):], mask.shape, self.training)
+                return self._samplers[item_index]
             analysis = self.mask_analysis(pair_index)
             self._samplers[item_index] = CropSampler(analysis, tuple(mask.shape),
                 stable_seed(self.seed, 0, f"{pair.source_id}:{pair.stem}:{center_z}"),
@@ -440,7 +466,7 @@ class JdllSegmentationDataset(Dataset):
             if item_index not in loaded:
                 loaded[item_index] = self._load_item(item_index)
             pair, image, mask, normalization_statistics, source_has_instance_ids = loaded[item_index]
-            sampler = self._sampler(item_index, mask) if self.training or self.sample_count is not None else None
+            sampler = self._sampler(item_index, mask) if self.training or self.sample_count is not None or hasattr(self,"windows") else None
             if self.training and sampler is not None and empty is not True and cfg.skip_empty_patches and not sampler.has_foreground:
                 continue
             object_diameter = self.instance_sizes.get(pair.stem, self.fallback_instance_size)
@@ -453,6 +479,7 @@ class JdllSegmentationDataset(Dataset):
                     rng=rng,
                     training=self.training,
                     object_diameter_px=object_diameter,
+                    semantic_scale=self.semantic_scales.get(pair.stem),
                     spacing=(
                         self.target_spacing
                         if self.dimensions == "3d"
@@ -481,6 +508,12 @@ class JdllSegmentationDataset(Dataset):
                 affine_probability=0,
                 elastic_probability=0,
             )
+            window_sampler = self._sampler(index, mask) if self.training or hasattr(self,"windows") else None
+            if hasattr(self, "windows"):
+                from copy import copy
+                window_sampler = copy(window_sampler)
+                window_sampler.training = False
+                fallback = replace(fallback, training_scale_jitter=(1.,1.), aggressive_scale_jitter=(1.,1.))
             image_plan = SpatialImagePlan() if self.defer_spatial else None
             try:
                 image, mask, validity = apply_augmentation(
@@ -490,11 +523,12 @@ class JdllSegmentationDataset(Dataset):
                     rng=rng,
                     training=self.training,
                     object_diameter_px=self.instance_sizes.get(pair.stem, self.fallback_instance_size),
+                    semantic_scale=self.semantic_scales.get(pair.stem),
                     normalization_statistics=normalization_statistics,
                     defer_photometric=self.defer_photometric,
                     image_plan=image_plan,
                     return_validity=True,
-                    sampler=self._sampler(index, mask) if self.training else None,
+                    sampler=window_sampler,
                     empty=empty, require_background=require_background,
                     metadata=metadata,
                 )

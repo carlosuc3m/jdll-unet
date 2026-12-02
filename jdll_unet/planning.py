@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from itertools import product
 from pathlib import Path
@@ -77,6 +76,12 @@ def _sidecar_spacing(path: Path) -> tuple[float, float, float] | None:
         except (OSError, json.JSONDecodeError) as exc:
             raise DataFormatError(f"Invalid spacing sidecar {candidate}: {exc}") from exc
         spacing = _positive_spacing(payload.get("spacing") if isinstance(payload, dict) else None)
+        if isinstance(payload, dict) and payload.get("unit") and isinstance(payload.get("spacing"), list):
+            from jdll_roi.calibration import _um
+            measured = tuple(_um(v, payload["unit"]) for v in payload["spacing"])
+            if len(measured) == 2:
+                return None
+            spacing = _positive_spacing(measured)
         if spacing is None:
             raise DataFormatError(f"Spacing sidecar {candidate} must contain three positive Z,Y,X values")
         return spacing
@@ -87,32 +92,17 @@ def _ome_spacing(path: Path) -> tuple[float, float, float] | None:
     def read(tif: Any, file_format: str) -> tuple[float, float, float] | None:
         if file_format != "TIFF":
             return None
-        try:
-            metadata = tif.ome_metadata
-            imagej = tif.imagej_metadata or {}
-            if metadata:
-                root = ET.fromstring(metadata)
-                pixels = next((element for element in root.iter() if element.tag.endswith("Pixels")), None)
-                if pixels is not None:
-                    x_text = pixels.attrib.get("PhysicalSizeX")
-                    y_text = pixels.attrib.get("PhysicalSizeY")
-                    z_text = pixels.attrib.get("PhysicalSizeZ")
-                    spacing = _positive_spacing((z_text, y_text, x_text)) if x_text and y_text and z_text else None
-                    if spacing is not None:
-                        return spacing
-            if "spacing" in imagej:
-                z = float(imagej["spacing"])
-                page = tif.pages[0]
-                xres = page.tags.get("XResolution")
-                yres = page.tags.get("YResolution")
-                if xres and yres:
-                    xv = xres.value
-                    yv = yres.value
-                    x_size = float(xv[1]) / float(xv[0])
-                    y_size = float(yv[1]) / float(yv[0])
-                    return _positive_spacing((z, y_size, x_size))
-        except (ValueError, ET.ParseError):
-            return None
+        from .calibration import tiff_spacing
+        measured = _positive_spacing(tiff_spacing(tif))
+        if measured is not None:
+            return measured
+        # Older ImageJ hyperstacks may specify relative Z spacing without a physical unit.
+        ij = tif.imagej_metadata or {}
+        tags = tif.pages[0].tags
+        if ij.get("spacing") and not ij.get("unit") and "XResolution" in tags and "YResolution" in tags:
+            xy = [tags[a + "Resolution"].value for a in "YX"]
+            if all(num > 0 for num, den in xy):
+                return _positive_spacing([ij["spacing"], *(den / num for num, den in xy)])
         return None
 
     return current_read_session().read(path, read, pixels=False)

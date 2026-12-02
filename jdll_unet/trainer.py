@@ -68,10 +68,9 @@ from .scale import (
     InstanceSizeEstimate,
     aggregate_instance_statistics,
     instance_scale_factor,
-    target_instance_diameter,
 )
 from .schedulers import LearningRateScheduler
-from .semantic_scale import semantic_scale_diagnostics
+from .semantic_scale import IndexedRegions, semantic_scale_diagnostics
 from .spatial_augment import SpatialImageBatch, collate_spatial_samples
 from .targets import boundary_target, complete_device_targets
 from .training_geometry import resolve_training_geometry
@@ -162,6 +161,7 @@ def _full_volume_validation(
     target_spacing: tuple[float, float, float] | None,
     instance_sizes: dict[str, float] | None = None,
     target_object_size: float | None = None,
+    semantic_scales: dict | None = None,
     label_values: list[int] | None = None,
     min_scale: float = 0.25,
     max_scale: float = 4.0,
@@ -225,8 +225,9 @@ def _full_volume_validation(
             else:
                 current_image = image
             current_mask = mask[z] if z is not None else mask
-            if scale != 1.0:
-                size = tuple(max(1, round(length * scale)) for length in current_image.shape[1:])
+            factors = (semantic_scales or {}).get(pair.stem, (scale,) * (current_image.ndim - 1))
+            if any(value != 1 for value in factors):
+                size = tuple(max(1, round(length * value)) for length, value in zip(current_image.shape[1:], factors, strict=True))
                 current_image = torch.nn.functional.interpolate(
                     torch.from_numpy(np.ascontiguousarray(current_image[None])),
                     size=size,
@@ -483,7 +484,7 @@ def _restore_completed_epoch(
     volumetric = current["architecture_config"].get("dimensions") in {"2.5d", "3d"}
     if (volumetric or current["task"] == "instance_friendly") and saved.get("validation_selection") != current.get("validation_selection"):
         raise TrainingError("Cannot resume with changed validation checkpoint selection; start a new run or fine-tune")
-    if volumetric:
+    if volumetric and validation_data is not None:
         state_path = checkpoint_path.parent / "validation_state.json"
         if not state_path.is_file():
             raise TrainingError("Cannot resume: full-validation scheduling state is missing")
@@ -966,13 +967,16 @@ def _train(
         architecture_probe,
         inherited=source_model is not None or resume_architecture is not None,
         continuation=run,
+        parent_instance_scale=(source_model.model_config.get("instance_scale") if source_model else
+                               checkpoint["model_config"].get("instance_scale") if checkpoint else None),
+        parent_config=(source_model.model_config if source_model else checkpoint["model_config"] if checkpoint else None),
         device=device,
         available_memory=_available_memory_bytes(device),
         emit=emit_plan,
         check_cancel=check_cancel,
     )
     train_pairs, val_pairs = geometry.train, geometry.val
-    if run:
+    if run and geometry.windows is None:
         run.record_domains(*[[(p.image, p.mask, p.region) for p in group] for group in (train_pairs, val_pairs)])
     dimensions = geometry.architecture.dimensions
     if device.type == "mps" and dimensions == "3d":
@@ -1006,12 +1010,21 @@ def _train(
     if detected_task in {"binary_semantic", "multiclass_semantic"}:
 
         def diagnostic_masks():
+            from jdll_roi import indexed, open_index
+            from .image_reading import current_read_session
             for pair in train_pairs:
                 check_cancel()
+                factor = float(np.prod((geometry.semantic_scales or {}).get(pair.stem, 1.)))
+                if indexed(pair.mask):
+                    if dimensions == "3d":
+                        factor *= float(np.prod(np.asarray(case_spacings[pair.stem]) / dataset_plan.target_spacing))
+                    values = current_read_session().roi_values.get(str(pair.mask))
+                    yield IndexedRegions(open_index(pair.mask).statistics(pair.region), values, factor)
+                    continue
                 mask = load_domain_mask(pair, dimensions=dimensions)
                 if dimensions == "3d" and dataset_plan.target_spacing is not None:
                     mask = resample_mask(mask, case_spacings[pair.stem], dataset_plan.target_spacing)
-                yield mask
+                yield mask, factor
 
         dataset_fingerprint["semantic_scale_diagnostics"] = semantic_scale_diagnostics(
             diagnostic_masks(),
@@ -1058,19 +1071,12 @@ def _train(
                 "Instance scale normalization could not measure any valid training instances; "
                 "check masks or disable border exclusion"
             )
-        fallback_instance_size = float(
-            np.median([estimate.median_diameter_px for estimate in training_scale_estimates])
-        )
-        target_diameter = target_instance_diameter(
-            scale_cfg.target_object_fraction, patch_size,
-            spacing=dataset_plan.target_spacing if dimensions == "3d" else None,
-            reference_patch=geometry.reference_patch if scale_cfg.mode == "downsample_only" else None,
-        )
-        canonical_scales = np.asarray(
-            [instance_scale_factor(target_diameter, estimate.median_diameter_px, mode=scale_cfg.mode,
-                                   min_scale=0.0, max_scale=float("inf"))
-             for estimate in training_scale_estimates], dtype=np.float64
-        )
+        scale_reference = geometry.instance_scale
+        assert scale_reference is not None
+        fallback_instance_size = scale_reference["raw_p50"]
+        target_diameter = scale_reference["target_object_size"]
+        training_nominal_scale = scale_reference["nominal_scale"]
+        achieved_diameter = scale_reference["model_space_p50"]
         dataset_statistics = {
             "instance_scale_statistics": {
                 "mode": scale_cfg.mode,
@@ -1081,17 +1087,8 @@ def _train(
                 "training_images_without_valid_instances": len(train_pairs) - len(train_instance_sizes),
                 "validation_images_without_valid_instances": len(val_pairs) - len(val_instance_sizes),
                 "disconnected_instance_components_relabelled": repaired_instance_components,
-                "canonical_scale": {
-                    "median": float(np.median(canonical_scales)),
-                    "minimum": float(canonical_scales.min()),
-                    "maximum": float(canonical_scales.max()),
-                    "images_below_minimum_clamp": int(
-                        np.count_nonzero(canonical_scales < scale_cfg.min_effective_scale)
-                    ),
-                    "images_above_maximum_clamp": int(
-                        np.count_nonzero(canonical_scales > scale_cfg.max_effective_scale)
-                    ),
-                },
+                **scale_reference,
+                "canonical_scale": dict.fromkeys(("median", "minimum", "maximum"), training_nominal_scale),
             }
         }
         write_json(output_dir / "dataset_statistics.json", dataset_statistics)
@@ -1255,10 +1252,13 @@ def _train(
                     scale_cfg.aggressive_scale_jitter, scale_cfg.aggressive_jitter_probability)
     if instance_scale_enabled:
         train_dataset.augmentation.instance_scale_enabled = True
+        train_dataset.augmentation.nominal_scale = training_nominal_scale
         train_dataset.augmentation.target_object_diameter_px = target_diameter
+    train_dataset.semantic_scales = geometry.semantic_scales or {}
     stratified_validation = False
+    training_only = not val_pairs and geometry.windows is not None
     val_dataset = make_dataset(
-        val_pairs,
+        train_pairs if training_only else val_pairs,
         detected_task,
         label_values=label_values,
         normalization=train_config.normalization,
@@ -1270,8 +1270,8 @@ def _train(
         training=False,
         dimensions=dimensions,
         seed=train_config.seed + 10_000,
-        instance_sizes=val_instance_sizes,
-        fallback_instance_size=fallback_instance_size,
+        instance_sizes=train_instance_sizes if training_only else val_instance_sizes,
+        fallback_instance_size=achieved_diameter if instance_scale_enabled else None,
         context_slices=resolved_context_slices,
         context_stride_policy=resolved_context_policy,
         context_stride=train_config.context.stride,
@@ -1283,12 +1283,22 @@ def _train(
     if instance_scale_enabled:
         val_dataset.augmentation.instance_scale_enabled = True
         val_dataset.augmentation.instance_scale_mode = scale_cfg.mode
-        val_dataset.augmentation.target_object_diameter_px = target_diameter
+        val_dataset.augmentation.target_object_diameter_px = achieved_diameter
         val_dataset.augmentation.min_effective_scale = scale_cfg.min_effective_scale
         val_dataset.augmentation.max_effective_scale = scale_cfg.max_effective_scale
     val_dataset.augmentation.max_padding_ratio = train_config.max_padding_ratio
+    val_dataset.semantic_scales = geometry.semantic_scales or {}
     validation_data: PlannedValidationDataset | None = None
-    if volumetric:
+    if geometry.windows:
+        windows = geometry.windows
+        by_stem = windows["by_stem"]
+        if windows["route"] == "windows":
+            train_dataset.use_windows(windows["train"], windows["val"], by_stem)
+            val_dataset.use_windows(windows["train"][:max(1, train_config.preview_count)] if training_only
+                                    else windows["val"], (), by_stem)
+        else:
+            val_dataset.use_windows(windows["tiles"], (), by_stem)
+    if volumetric and geometry.windows is None:
         validation_data = PlannedValidationDataset(
             val_dataset, train_config.validation, microbatch_size, check_cancel=check_cancel, emit=emit_plan,
             path=output_dir / "validation_plan.json",
@@ -1456,7 +1466,7 @@ def _train(
             "foreground_probability": foreground_probability,
             "skip_empty_images": train_config.skip_empty_images,
             "skip_empty_patches": train_config.skip_empty_patches,
-            "empty_patch_fraction": train_config.empty_patch_fraction,
+            "empty_patch_fraction": 0.05 if train_dataset.empty_patch_fraction == AUTO else train_dataset.empty_patch_fraction,
             "empty_patch_max_retries": train_config.empty_patch_max_retries,
             "include_empty_patches_after_max_retries": train_config.include_empty_patches_after_max_retries,
             "empty_training_images": len(empty_train_pairs),
@@ -1504,7 +1514,6 @@ def _train(
                 matching_iou_threshold=0.5, tie_breaker="minimum_regular_validation_loss",
                 reconstruction_candidates=reconstruction_candidates(train_config.postprocessing,
                                                    train_config.validation.reconstruction_candidates))
-    write_json(output_dir / "config.json", model_config)
     model_metadata = {
         "format_version": 1,
         "architecture": arch.name,
@@ -1539,15 +1548,23 @@ def _train(
                 "measure": scale_cfg.object_size_measure,
                 "training_size_summary": {
                     "distribution": "per_source_median_diameters",
-                    "median": float(np.median([e.median_diameter_px for e in training_scale_estimates])),
-                    "p20": float(np.percentile([e.median_diameter_px for e in training_scale_estimates], 20)),
-                    "p80": float(np.percentile([e.median_diameter_px for e in training_scale_estimates], 80)),
+                    "median": achieved_diameter,
+                    "p20": training_nominal_scale * float(np.percentile([e.median_diameter_px for e in training_scale_estimates], 20)),
+                    "p80": training_nominal_scale * float(np.percentile([e.median_diameter_px for e in training_scale_estimates], 80)),
                 },
             }
             if instance_scale_enabled
             else None
         ),
     }
+    if instance_scale_enabled:
+        model_metadata["instance_scale"].update(scale_reference)
+        model_config["instance_scale"] = dict(model_metadata["instance_scale"])
+    if geometry.semantic_boxes:
+        model_config["semantic_boxes"] = model_metadata["semantic_boxes"] = geometry.semantic_boxes
+    if geometry.calibration:
+        model_config["calibration"] = model_metadata["calibration"] = geometry.calibration
+    write_json(output_dir / "config.json", model_config)
     write_json(output_dir / "model_metadata.json", model_metadata)
     resumed = None
     if resume_from is not None:
@@ -1573,7 +1590,7 @@ def _train(
         else:
             emit_plan("warning", message="Weights restored; checkpoint has no optimizer state. Starting a new optimizer.")
     full_history: list[dict[str, Any]] = []
-    if volumetric:
+    if volumetric and validation_data is not None:
         state_path = output_dir / "validation_state.json"
         state = json.loads(state_path.read_text()) if resumed and state_path.exists() else {}
         interval = int(train_config.validation.full_every or 0)
@@ -1645,6 +1662,8 @@ def _train(
         full_request = None
         anchors: list[PreviewAnchor] = []
         patch_reconstruction = None
+        if training_only:
+            return dict(epoch=epoch, train_losses=train_loss_means, val_losses={}, val_metrics={}), None, False, [], None, {}, False
         if validation_data is not None:
             check_cancel()
             assert full_schedule is not None
@@ -1667,7 +1686,7 @@ def _train(
             validated_samples = 0
             with torch.inference_mode():
                 for val_step, (images, target_batch) in enumerate(val_loader):
-                    if val_step >= train_config.validation.light_steps:
+                    if geometry.windows is None and val_step >= train_config.validation.light_steps:
                         break
                     images = images.to(device, non_blocking=True)
                     cpu_validity = target_batch.get("valid") if isinstance(target_batch, dict) else None
@@ -1712,10 +1731,9 @@ def _train(
         light_score = primary_metric(detected_task, epoch_record["val_metrics"])
         if patch_reconstruction is not None:
             epoch_record["validation_reconstruction"] = patch_reconstruction
-        if volumetric:
-            assert full_schedule is not None
+        if full_schedule is not None:
             epoch_record["validation_schedule"] = full_schedule.state_dict()
-        run_full_validation = not volumetric and train_config.validation.mode == "full" and bool(train_config.validation.full_every) and (
+        run_full_validation = geometry.windows is None and not volumetric and train_config.validation.mode == "full" and bool(train_config.validation.full_every) and (
             baseline or epoch % int(train_config.validation.full_every or 1) == 0 or epoch == train_config.epochs
         )
         if run_full_validation:
@@ -1734,7 +1752,8 @@ def _train(
                 case_spacings=case_spacings,
                 target_spacing=dataset_plan.target_spacing,
                 instance_sizes=val_instance_sizes,
-                target_object_size=target_diameter if instance_scale_enabled else None,
+                target_object_size=achieved_diameter if instance_scale_enabled else None,
+                semantic_scales=geometry.semantic_scales,
                 label_values=label_values,
                 min_scale=scale_cfg.min_effective_scale,
                 max_scale=scale_cfg.max_effective_scale,
@@ -1755,7 +1774,7 @@ def _train(
                 full_validation_bad += 1
         else:
             score = light_score
-        selector_update = volumetric or train_config.validation.mode == "light" or run_full_validation or not train_config.validation.full_every
+        selector_update = bool(geometry.windows) or volumetric or train_config.validation.mode == "light" or run_full_validation or not train_config.validation.full_every
         if detected_task == "instance_friendly" or volumetric:
             epoch_record["validation_selection"] = {**model_config["validation_selection"],
                 "evaluated": selector_update, "value": score if selector_update else None,
@@ -1765,6 +1784,7 @@ def _train(
     if checkpoint is not None:
         first_epoch = run.start + 1
         global_step = run.start * steps_per_epoch
+    if checkpoint is not None and not training_only:
         record = checkpoint["metrics"]
         if run.validation_changed or run.selected.get("score") is None:
             record, best_score, _, _, _, _, _ = validate_epoch(run.start, {}, baseline=True)
@@ -1914,7 +1934,12 @@ def _train(
             model_config,
         )
 
-        epoch_record, score, selector_update, anchors, full_request, losses_mean, run_full_validation = validate_epoch(epoch, train_loss_means)
+        try:
+            epoch_record, score, selector_update, anchors, full_request, losses_mean, run_full_validation = validate_epoch(epoch, train_loss_means)
+        except Exception:
+            if not (output_dir / "weights_last.pt").exists():
+                _atomic_copy(output_dir / "weights_pending.pt", output_dir / "weights_last.pt")
+            raise
         patch_reconstruction = epoch_record.get("validation_reconstruction")
         lr_scheduler.step_epoch(score if selector_update else None)
         epoch_record["learning_rate"] = lr_scheduler.current_lr
@@ -1960,8 +1985,7 @@ def _train(
             {"history": history, "best_score": best_score if math.isfinite(best_score) else None},
         )
         (output_dir / "weights_pending.pt").unlink(missing_ok=True)
-        if volumetric:
-            assert full_schedule is not None
+        if full_schedule is not None:
             write_json(output_dir / "validation_state.json", {"epoch": epoch, **full_schedule.state_dict()})
             emit_plan("checkpoint", kind="last", action="overwritten" if last_existed else "saved", epoch=epoch,
                       path=str(output_dir / "weights_last.pt"), scope="regular_patches",
@@ -1973,7 +1997,7 @@ def _train(
                           message=f"{'New best' if improved else 'Tied best'} regular validation {model_config['validation_selection']['metric']}={score:.6g} at epoch {epoch}.")
         if not callbacks.emit(
             "progress",
-            message=f"UNet validation epoch {epoch}",
+            message=f"UNet {'training' if training_only else 'validation'} epoch {epoch}",
             current=global_step,
             maximum=total_steps,
             epoch=epoch,
@@ -2029,7 +2053,8 @@ def _train(
             latest_preview_path = preview_event["latest_preview_path"]
             callbacks.emit(
                 "preview",
-                message=f"UNet validation preview epoch {epoch}",
+                message=f"UNet {'training' if training_only else 'validation'} preview epoch {epoch}",
+                preview_scope="training" if training_only else "validation",
                 current=global_step,
                 maximum=total_steps,
                 epoch=epoch,
@@ -2076,7 +2101,7 @@ def _train(
         "model_path": str(output_dir / "model.pt"),
         "task": detected_task,
         "epochs": train_config.epochs,
-        "best_score": best_score,
+        "best_score": best_score if math.isfinite(best_score) else None,
         "metrics": history[-1] if history else {},
         "loss_weights": effective_loss_weights,
         "target_sparsity": target_sparsity,
@@ -2104,7 +2129,7 @@ def _train(
         model_path=result["model_path"],
         task=detected_task,
         epochs=train_config.epochs,
-        best_score=best_score,
+        best_score=best_score if math.isfinite(best_score) else None,
         learning_rate=lr_scheduler.current_lr,
         metrics_path=result["metrics_path"],
         config_path=result["config_path"],

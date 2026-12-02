@@ -24,7 +24,7 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Image Processing",
 ]
 dependencies = [
-  "jdll-roi @ git+https://github.com/carlosuc3m/jdll-roi.git@e5310d36cd8ea62639ef19f8d0373be7c878f5c4",
+  "jdll-roi @ git+https://github.com/carlosuc3m/jdll-roi.git@cea5f2b4910a3e77b03f8f9aed317b6d9c8808fb",
   "numpy",
   "numba>=0.60; platform_system != 'Darwin' or platform_machine != 'x86_64'",
   # Numba 0.62 is the last release with official Intel macOS support.

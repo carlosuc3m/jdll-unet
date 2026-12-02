@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from .errors import ConfigError, DataFormatError, DatasetError
-from .image_reading import ImageReadSession, current_read_session
+from .image_reading import ImageReadSession, current_read_session, active_read_session
 from .io import ImageMaskPair, load_image, load_mask, validate_mask_labels
 from .label_statistics import analyze_mask
 
@@ -135,6 +135,24 @@ class DomainReader:
         self.cache: OrderedDict[tuple[str, int, int, int, int, int, str], np.ndarray] = OrderedDict()
         self.bytes = 0
         self._cache_lock = RLock()
+        self.source_cache = None
+
+    def plan_sources(self,reads,directory,workers=0):
+        from .source_cache import SourceCache
+        if not reads or len(reads)>5:
+            return
+        self.close()
+        self.source_cache = SourceCache(self,reads,directory,workers)
+        self.max_bytes = self.source_cache.budget
+        for path in sorted(self.source_cache.resident):
+            self.read(Path(path))
+
+    def close(self):
+        self.cache.clear()
+        self.bytes = 0
+        if self.source_cache is not None:
+            self.source_cache.close()
+            self.source_cache = None
 
     def __getstate__(self):
         return {key: value for key, value in vars(self).items() if key != "_cache_lock"}
@@ -155,6 +173,11 @@ class DomainReader:
 
     def _admit(self, key: tuple, array: np.ndarray) -> None:
         with self._cache_lock:
+            fixed = self.source_cache
+            if fixed and key[-1]=="image" and key[0] not in fixed.resident:
+                if not isinstance(array,np.memmap):
+                    fixed.store_backing(key[0],array)
+                return
             if key in self.cache or array.nbytes > self.max_bytes or self.max_bytes == 0:
                 return
             required = self.bytes + array.nbytes - self.max_bytes
@@ -172,16 +195,22 @@ class DomainReader:
                 for candidate in victims:
                     if required <= 0:
                         break
+                    if fixed and candidate[0] in fixed.resident:
+                        continue
                     if plan is not None and priority(candidate, self.cache[candidate].nbytes) > incoming:
                         return
                     evict.append(candidate)
                     required -= self.cache[candidate].nbytes
+                if required > 0:
+                    return
             # Do not partially evict useful sources when the incoming source is rejected.
             for candidate in evict:
                 self.bytes -= self.cache.pop(candidate).nbytes
             array.flags.writeable = False
             self.cache[key] = array
             self.bytes += array.nbytes
+            if fixed:
+                fixed.trim(self.max_bytes-self.bytes)
 
     def read(self, path: Path, *, role: str = "image", selection: tuple[slice, ...] | None = None) -> np.ndarray:
         from jdll_roi import indexed, open_index
@@ -194,10 +223,20 @@ class DomainReader:
         key = (os.path.abspath(path), stat.st_dev, stat.st_ino,
                stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, role)
         with self._cache_lock:
+            fixed = self.source_cache
+            if fixed and key[0] in fixed.backing:
+                arr = np.load(fixed.backing[key[0]],mmap_mode="r",allow_pickle=False)
+                return arr if selection is None else arr[selection]
             if key in self.cache:
                 self.cache.move_to_end(key)
                 return self.cache[key] if selection is None else self.cache[key][selection]
         if selection is not None:
+            if fixed:
+                def blocks(array,region):
+                    with self._cache_lock:
+                        return fixed.region(key,array,region,self.max_bytes-self.bytes)
+                return self.session.region(path,selection,role=role,blocks=blocks,
+                                           on_full_decode=lambda arr:self._admit(key,arr))
             return self.session.region(path, selection, role=role,
                                        on_full_decode=lambda array: self._admit(key, array))
         array = self.session.pixels(path, role=role, memmap=True)
@@ -220,7 +259,11 @@ def available_host_memory() -> int | None:
         try:
             available = int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
         except (AttributeError, OSError, ValueError):
-            return None
+            try:
+                import psutil
+                available = psutil.virtual_memory().available
+            except (ImportError, OSError):
+                return None
     # Container-visible RAM can be much smaller than the host's MemAvailable.
     for root, limit_name, usage_name in (
         ("/sys/fs/cgroup", "memory.max", "memory.current"),
@@ -243,7 +286,9 @@ def resolve_data_cache_bytes(requested_mb: float | str) -> int:
 
 
 def domain_reader() -> DomainReader:
-    session = current_read_session()
+    session = active_read_session()
+    if session is None:
+        return DomainReader()
     if session.domain_reader is None:
         session.domain_reader = DomainReader(session=session)
     return session.domain_reader

@@ -3,11 +3,80 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 from scipy import ndimage as ndi
+
+
+@dataclass
+class IndexedRegions:
+    analysis: Any
+    classes: Any
+    pixel_factor: float
+
+
+def source_box_median(mask=None, index=None, bounds=(), dimensions="2d"):
+    """Median XY bounding rectangle of individual foreground regions in one source."""
+    interior, all_boxes = [], []
+
+    def add(box, shape):
+        area = np.prod([b - a for a, b in box[-2:]], dtype=np.int64)
+        if area:
+            all_boxes.append(int(area))
+            if all(a > 0 and b < n for (a, b), n in zip(box, shape, strict=True)):
+                interior.append(int(area))
+
+    if index is not None:
+        analysis = index.statistics(bounds)
+        # A multi-plane ROI is one annotated region in the original volume.
+        for region in analysis.objects.values():
+            add(region.bounds, analysis.shape)
+    else:
+        planes = mask if dimensions != "3d" and mask.ndim == 3 else (mask,)
+        for plane in planes:
+            for label in np.unique(plane):
+                if label <= 0:
+                    continue
+                components, _ = ndi.label(plane == label)
+                for slices in ndi.find_objects(components):
+                    add(tuple((s.start, s.stop) for s in slices), plane.shape)
+    return float(np.median(interior or all_boxes)) if all_boxes else None
+
+
+def box_distribution(areas):
+    values = np.asarray(areas, dtype=np.float64)
+    values = values[np.isfinite(values) & (values > 0)]
+    if not values.size:
+        return {"sources": 0, "unit": "xy_box_area_px2"}
+    low, high = values.min(), values.max()
+    if low == high:
+        low, high = low / np.sqrt(2), high * np.sqrt(2)
+    edges = np.geomspace(low, high, 33)
+    edges[0], edges[-1] = low, high
+    counts = np.histogram(values, bins=edges)[0]
+    return {"sources": len(values), "unit": "xy_box_area_px2",
+            **{f"p{q}": float(np.percentile(values, q)) for q in (10, 50, 90)},
+            "edges": edges.tolist(), "counts": counts.tolist()}
+
+
+def semantic_finetune_factor(parent, current):
+    if min(parent.get("sources", 0), current.get("sources", 0)) < 3 or parent.get("unit") != current.get("unit"):
+        return 1.0
+    old, new = (np.array([d.get(f"p{q}", np.nan) for q in (10, 50, 90)], dtype=float)
+                for d in (parent, current))
+    if not (np.all(np.isfinite([old, new])) and np.all(old > 0) and np.all(new > 0)):
+        return 1.0
+    factors = np.sqrt(old / new)
+    if factors.max() <= 1.25 * factors.min():
+        scale = factors[1]
+    elif old[0] <= new[0] and new[-1] <= old[-1]:
+        scale = np.clip(factors[1], factors[0], factors[-1])
+    else:
+        return 1.0
+    return 1.0 if 1 / 1.10 <= scale <= 1.10 else float(np.clip(scale, 0.25, 4))
 
 
 def _region_measures(binary: npt.NDArray[np.bool_]) -> tuple[list[int], list[int]]:
@@ -58,15 +127,36 @@ def semantic_scale_diagnostics(
     border_counts: dict[int | str, int] = dict.fromkeys(keys, 0)
     cases = 0
 
-    for mask in masks:
+    for source in masks:
         cases += 1
+        if isinstance(source, IndexedRegions):
+            analysis = source.analysis
+            plane_mode = dimensions != "3d" and len(analysis.shape) == 3
+            groups = analysis.planes if plane_mode else (analysis.objects,)
+            shape = analysis.shape[-2:] if plane_mode else analysis.shape
+            for group in groups:
+                for obj, region in group.items():
+                    cls = source.classes[obj] if source.classes is not None else obj
+                    if cls <= 0:
+                        continue
+                    value = region.count * source.pixel_factor / denominator
+                    for key in ("foreground", int(cls)):
+                        if key not in primary:
+                            continue
+                        fallback[key].append(value)
+                        if region.touches_border(shape):
+                            border_counts[key] += 1
+                        else:
+                            primary[key].append(value)
+            continue
+        mask, pixel_factor = source if isinstance(source, tuple) else (source, 1.)
         planes = mask if dimensions in {"2d", "2.5d"} and mask.ndim == 3 else (mask,)
         for plane in planes:
             for key in keys:
                 binary = plane > 0 if key == "foreground" else plane == key
                 interior, all_regions = _region_measures(binary)
-                primary[key].extend(value / denominator for value in interior)
-                fallback[key].extend(value / denominator for value in all_regions)
+                primary[key].extend(value * pixel_factor / denominator for value in interior)
+                fallback[key].extend(value * pixel_factor / denominator for value in all_regions)
                 border_counts[key] += len(all_regions) - len(interior)
 
     return {

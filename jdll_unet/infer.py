@@ -22,7 +22,7 @@ from .image_reading import image_reading_session
 from .io import load_image, normalize_image
 from .losses import primary_logits
 from .model import build_unet
-from .planning import read_spacing, resample_image_mask, resolve_context_stride, restore_continuous_maps
+from .planning import read_spacing, resolve_context_stride, restore_continuous_maps
 from .postprocess import postprocess_binary, postprocess_instance, postprocess_multiclass
 from .scale import instance_scale_factor, resize_2d_channels, resolve_instance_scale_mode
 from .semantic_scale import compare_semantic_region_fraction
@@ -402,9 +402,29 @@ def _infer_impl(
         if dataset_plan.get("target_spacing")
         else None
     )
+    from .calibration import measured_spacing
+    spatial_axes = "zyx" if dimensions == "3d" else "yx"
+    source_spacing = (None,) * 3
+    if isinstance(inputs, dict):
+        if inputs.get("spacing_um") is not None:
+            supplied = tuple(inputs["spacing_um"])
+            if len(supplied) not in (2, 3) or any(v is not None and (not np.isfinite(v) or v <= 0) for v in supplied):
+                raise InferenceError("spacing_um requires positive measured YX or ZYX spacings")
+            source_spacing = (None,) * (3 - len(supplied)) + supplied
+        elif inputs.get("spacing_path") or inputs.get("image_path"):
+            source_spacing = measured_spacing(Path(inputs.get("spacing_path") or inputs["image_path"]))
+        if all(v is not None for v in source_spacing):
+            input_spacing = tuple(source_spacing)
+    effective = (model_config.get("calibration") or {}).get("effective", {})
+    native_to_base = np.ones(len(spatial_axes))
     if dimensions == "3d" and input_spacing is not None and target_spacing is not None:
-        dummy_mask = np.zeros(image.shape[1:], dtype=np.uint8)
-        image, _ = resample_image_mask(image, dummy_mask, input_spacing, target_spacing)
+        native_to_base = np.array(input_spacing) / target_spacing
+    calibrated = bool(all(source_spacing[i] and a in effective for i, a in ((-2, "y"), (-1, "x"))))
+    if calibrated:
+        native_to_base[-2:] = [source_spacing[-2] / effective["y"], source_spacing[-1] / effective["x"]]
+        if dimensions == "3d":
+            native_to_base[0] = (source_spacing[0] / effective["z"] if source_spacing[0] and "z" in effective
+                                 else np.sqrt(np.prod(native_to_base[-2:])))
     progress.stage = "planning"
     tile_size = (
         config.get("tile_size") or train_cfg.get("patch_size") or ([16, 96, 96] if dimensions == "3d" else [128, 128])
@@ -416,6 +436,7 @@ def _infer_impl(
     if task_name in {"binary_semantic", "multiclass_semantic"}:
         supplied_fraction = config.get("semantic_region_fraction")
         semantic_values = {
+            "semantic_box_area": config.get("semantic_box_area"),
             "semantic_region_area": config.get("semantic_region_area"),
             "semantic_region_volume": config.get("semantic_region_volume"),
             "semantic_region_size": config.get("semantic_region_size"),
@@ -437,21 +458,27 @@ def _infer_impl(
         if supplied_measure is not None:
             try:
                 diagnostic_patch = (metadata.get("semantic_scale_diagnostics") or {}).get("patch_size", tile_size)
-                supplied_fraction = float(supplied_measure) / float(np.prod(diagnostic_patch))
+                if semantic_values["semantic_box_area"] is not None:
+                    supplied_fraction = float(supplied_measure) * np.prod(native_to_base[-2:])
+                else:
+                    supplied_fraction = float(supplied_measure) / float(np.prod(diagnostic_patch))
             except (TypeError, ValueError) as exc:
                 raise InferenceError("semantic region size must be a positive number") from exc
         if supplied_fraction is not None:
             try:
-                semantic_scale_comparison = compare_semantic_region_fraction(
-                    float(supplied_fraction), metadata.get("semantic_scale_diagnostics") or {}
-                )
+                diagnostics = metadata.get("semantic_scale_diagnostics") or {}
+                if semantic_values["semantic_box_area"] is not None:
+                    boxes = model_config.get("semantic_boxes") or {}
+                    diagnostics = {"pooled_foreground": {"p10": boxes.get("p10"), "median": boxes.get("p50"),
+                                                         "p90": boxes.get("p90")}}
+                semantic_scale_comparison = compare_semantic_region_fraction(float(supplied_fraction), diagnostics)
             except (TypeError, ValueError) as exc:
                 raise InferenceError(str(exc)) from exc
             if semantic_scale_comparison["status"] == "training_distribution_unavailable":
                 raise InferenceError(
                     "This model does not contain semantic scale diagnostics; retrain it before using semantic size normalization"
                 )
-            scale_power = 1 / (3 if dimensions == "3d" else 2)
+            scale_power = 1 / (3 if dimensions == "3d" and semantic_values["semantic_box_area"] is None else 2)
             requested_scale = (1 / float(semantic_scale_comparison["ratio_to_training_median"])) ** scale_power
             try:
                 minimum_scale = float(config.get("semantic_scale_min_factor", 0.25))
@@ -473,18 +500,6 @@ def _infer_impl(
                 )
                 warnings.warn(message, RuntimeWarning, stacklevel=2)
                 callbacks.emit("warning", message=message, **semantic_scale_comparison)
-            scale_source_shape = image.shape[-2:] if dimensions == "2.5d" else image.shape[1:]
-            scaled_shape = tuple(max(1, int(round(size * semantic_scale_factor))) for size in scale_source_shape)
-            if dimensions == "2.5d":
-                flattened = image.reshape(image.shape[0] * image.shape[1], *image.shape[2:])
-                image = resize_2d_channels(flattened, cast(tuple[int, int], scaled_shape)).reshape(
-                    image.shape[0], image.shape[1], *scaled_shape
-                )
-            elif dimensions == "2d":
-                image = np.ascontiguousarray(resize_2d_channels(image, cast(tuple[int, int], scaled_shape)))
-            else:
-                image_t = torch.from_numpy(np.ascontiguousarray(image[None]))
-                image = F.interpolate(image_t, size=scaled_shape, mode="trilinear", align_corners=False)[0].numpy()
     progress.stage = "planning"
     overlap = _parse_overlap(config.get("tile_overlap", 0.25))
     blend_mode = str(config.get("tile_blending", "constant")).lower()
@@ -497,6 +512,13 @@ def _infer_impl(
     object_size = config.get("object_size", config.get("object_diameter"))
     if object_size is None and isinstance(inputs, dict):
         object_size = inputs.get("object_size", inputs.get("object_diameter"))
+    xy_hint = config.get("object_diameter_xy")
+    if isinstance(inputs, dict):
+        xy_hint = inputs.get("object_diameter_xy", xy_hint)
+    if xy_hint is not None:
+        if object_size is not None:
+            raise InferenceError("Supply one object diameter hint")
+        object_size = xy_hint
     if instance_scale_enabled and object_size is not None:
         size_unit = "physical units matching spacing" if dimensions == "3d" else "input pixels"
         try:
@@ -506,35 +528,38 @@ def _infer_impl(
         if object_size <= 0 or not np.isfinite(object_size):
             raise InferenceError(f"object_size must be a positive finite number in {size_unit}")
         training_patch = _parse_tile_size(train_cfg.get("patch_size", tile_size), dimensions)
-        scale_metadata = metadata.get("instance_scale") or {}
+        scale_metadata = model_config.get("instance_scale") or metadata.get("instance_scale") or {}
         target_diameter = float(
-            scale_metadata.get(
+            scale_metadata.get("model_space_p50") or scale_metadata.get(
                 "target_object_size", train_cfg.get("target_object_size") or
                 float(scale_cfg.get("target_object_fraction", 0.25)) * min(training_patch)
             )
         )
+        if dimensions == "3d" and xy_hint is not None:
+            if not scale_metadata.get("model_space_xy_p50"):
+                raise InferenceError("This volumetric model lacks a model-space XY diameter reference")
+            target_diameter = float(scale_metadata["model_space_xy_p50"])
         # Checkpoints predating the policy field used canonical normalization.
         scale_mode = resolve_instance_scale_mode(
             str(scale_metadata.get("mode", scale_cfg.get("mode", "canonical"))), dimensions
         )
         inference_scale = instance_scale_factor(
-            target_diameter, object_size, mode=scale_mode,
+            target_diameter, object_size * (np.sqrt(np.prod(native_to_base[-2:])) if dimensions != "3d" or xy_hint is not None else 1),
+            mode=scale_mode,
             min_scale=float(scale_cfg.get("min_effective_scale", 0.25)),
             max_scale=float(scale_cfg.get("max_effective_scale", 4.0)),
         )
-        if inference_scale != 1.0:
-            scale_source_shape = original_spatial_shape[-2:] if dimensions == "2.5d" else tuple(image.shape[1:])
-            scaled_shape = tuple(max(1, int(round(size * inference_scale))) for size in scale_source_shape)
-            if dimensions == "2.5d":
-                flattened = image.reshape(image.shape[0] * image.shape[1], *image.shape[2:])
-                image = resize_2d_channels(flattened, cast(tuple[int, int], scaled_shape)).reshape(
-                    image.shape[0], image.shape[1], *scaled_shape
-                )
-            elif dimensions == "2d":
-                image = np.ascontiguousarray(resize_2d_channels(image, cast(tuple[int, int], scaled_shape)))
-            else:
-                image_t = torch.from_numpy(np.ascontiguousarray(image[None]))
-                image = F.interpolate(image_t, size=scaled_shape, mode="trilinear", align_corners=False)[0].numpy()
+    applied_factors = native_to_base * inference_scale * semantic_scale_factor
+    shape = tuple(image.shape[-len(spatial_axes):])
+    scaled_shape = tuple(max(1, round(n * f)) for n, f in zip(shape, applied_factors, strict=True))
+    if scaled_shape != shape:
+        if dimensions == "3d":
+            image_t = torch.from_numpy(np.ascontiguousarray(image[None]))
+            image = F.interpolate(image_t, size=scaled_shape, mode="trilinear", align_corners=False)[0].numpy()
+        else:
+            flat = image.reshape(-1, *shape)
+            resized = resize_2d_channels(flat, cast(tuple[int, int], scaled_shape))
+            image = np.ascontiguousarray(resized.reshape(*image.shape[:-2], *scaled_shape))
     progress.stage = "planning"
     context_slices = int((model_config.get("architecture_config") or {}).get("context_slices", 3))
     context_cfg = train_cfg.get("context", {})
@@ -608,7 +633,7 @@ def _infer_impl(
     progress.check("reconstruction")
     if dimensions == "3d" and logits.shape[1:] != original_spatial_shape:
         logits = restore_continuous_maps(logits, original_spatial_shape)
-    elif semantic_scale_factor != 1.0 and logits.shape[1:] != original_spatial_shape:
+    elif task_name != "instance_friendly" and logits.shape[1:] != original_spatial_shape:
         if dimensions == "2.5d":
             channels, depth = logits.shape[:2]
             restored = resize_2d_channels(
@@ -687,6 +712,8 @@ def _infer_impl(
         "prepared_input_shape": [int(image.shape[0]), *prepared_spatial_shape],
         "original_input_shape": [int(image.shape[0]), *original_spatial_shape],
         "instance_scale_factor": inference_scale,
+        "model_pixels_per_source_pixel": applied_factors.tolist(),
+        "physical_calibration_applied": calibrated,
         "input_spacing": list(input_spacing) if input_spacing is not None else None,
         "target_spacing": list(target_spacing) if target_spacing is not None else None,
         "context_stride": context_stride if dimensions == "2.5d" else None,
