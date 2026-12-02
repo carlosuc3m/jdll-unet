@@ -611,6 +611,8 @@ def _save_previews(
     device: torch.device,
     preview_count: int,
     postprocessing: dict[str, Any] | None = None,
+    *,
+    scope: str = "validation",
 ) -> dict[str, str] | None:
     if preview_count <= 0:
         return None
@@ -672,7 +674,7 @@ def _save_previews(
                 break
     preview_path = (preview_dir / f"epoch_{epoch:04d}.json").resolve()
     latest_path = (preview_dir / "latest.json").resolve()
-    payload = {"epoch": epoch, "task": task, "items": saved}
+    payload = {"epoch": epoch, "task": task, "scope": scope, "items": saved}
     write_json(preview_path, payload)
     write_json(latest_path, payload)
     return {"preview_path": str(preview_path), "latest_preview_path": str(latest_path)}
@@ -2057,6 +2059,7 @@ def _train(
             preview_event = _save_previews(
                 output_dir, epoch, detected_task, model, val_loader, device, train_config.preview_count,
                 patch_reconstruction["postprocessing"] if patch_reconstruction is not None else None,
+                scope="training" if training_only else "validation",
             )
         if preview_event is not None:
             latest_preview_path = preview_event["latest_preview_path"]
