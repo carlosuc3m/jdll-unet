@@ -149,7 +149,12 @@ def test_ambiguous_and_conflicting_axes_fail(tmp_path):
 def test_aliases_do_not_leak_across_splits(tmp_path):
     pair, _ = inspect_pair(pair_files(tmp_path, (16, 16)))
     alias = tmp_path / "alias.tif"
-    alias.symlink_to(pair.image)
+    try:
+        alias.symlink_to(pair.image)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+        alias.hardlink_to(pair.image)
     with pytest.raises(DatasetError, match="split conflict"):
         assert_disjoint([pair], [replace(pair, image=alias)])
     other, _ = inspect_pair(pair_files(tmp_path, (16, 16), "other"))

@@ -179,10 +179,6 @@ def sample_patch(
             for start, pad, length, patch in zip(starts, pads, mask.shape, patch_size, strict=True)
         )
         real_mask = mask[source_slices]
-        if getattr(sampler, "held", None):
-            permitted = sampler.validity(source_slices)
-            if not np.all(permitted):
-                real_mask = np.where(permitted, real_mask.astype(np.int64, copy=False), -1)
         positive = bool(np.any(real_mask > 0))
         accepted = (not positive if empty is True else positive if empty is False or skip_empty else True)
         accepted = accepted and (not require_background or bool(np.any(real_mask == 0)))
@@ -415,7 +411,13 @@ def apply_augmentation(
         metadata["object_diameter_px"] = object_diameter_px or 0.25 * min(cfg.patch_size)
     volume_jitter = training and mask.ndim == 3 and cfg.jitter_distribution == "log_uniform_mixture"
     semantic_resize = semantic_scale is not None and any(s != 1 for s in semantic_scale)
-    if cfg.instance_scale_enabled or volume_jitter or semantic_resize:
+    planned_read = hasattr(sampler, "read")
+    image_support = None
+    if planned_read:
+        image,mask,validity,image_support = sampler.read(image,mask,cfg,rng,spacing,object_diameter_px,metadata)
+        if metadata is not None and "image_support" in metadata:
+            metadata["image_support"] = image_support
+    elif cfg.instance_scale_enabled or volume_jitter or semantic_resize:
         if cfg.instance_scale_enabled and (object_diameter_px is None or object_diameter_px <= 0):
             raise ValueError("A positive object diameter estimate is required for instance scale normalization")
         jitter = sample_scale_jitter(cfg, rng) if training and (cfg.instance_scale_enabled or volume_jitter) else 1.0
@@ -494,7 +496,7 @@ def apply_augmentation(
         result = image.astype(np.float32, copy=False), mask.astype(np.int64, copy=False)
         return (*result, validity) if return_validity else result
 
-    for spatial_axis in range(mask.ndim):
+    for spatial_axis in range(0 if planned_read else mask.ndim):
         if rng.random() < cfg.flip_probability:
             if image_plan is None:
                 image = np.flip(image, axis=spatial_axis + 1)
@@ -502,7 +504,7 @@ def apply_augmentation(
                 image_plan.flips.append(spatial_axis)
             mask = np.flip(mask, axis=spatial_axis)
             validity = np.flip(validity, axis=spatial_axis)
-    if rng.random() < cfg.rotate90_probability and mask.shape[-2] == mask.shape[-1]:
+    if not planned_read and rng.random() < cfg.rotate90_probability and mask.shape[-2] == mask.shape[-1]:
         k = int(rng.integers(0, 4))
         if image_plan is None:
             image = np.rot90(image, k, axes=(-2, -1))
@@ -510,21 +512,15 @@ def apply_augmentation(
             image_plan.quarter_turns = k
         mask = np.rot90(mask, k, axes=(-2, -1))
         validity = np.rot90(validity, k, axes=(-2, -1))
-    if cfg.affine_probability > 0 and rng.random() < cfg.affine_probability:
+    if not planned_read and cfg.affine_probability > 0 and rng.random() < cfg.affine_probability:
         image, mask, validity = _spatial_affine(
             image, mask, rng, cfg.rotation_degrees, (1.0, 1.0) if volume_jitter else cfg.scale_range,
             validity, cfg.max_padding_ratio, image_plan, metadata,
         )
     if cfg.lowres_probability > 0 and rng.random() < cfg.lowres_probability:
         image = _low_resolution(image, rng, spacing, image_plan, tuple(mask.shape))
-    if cfg.elastic_probability > 0 and rng.random() < cfg.elastic_probability:
+    if not planned_read and cfg.elastic_probability > 0 and rng.random() < cfg.elastic_probability:
         image, mask, validity = _elastic_deform(image, mask, rng, spacing, validity, cfg.max_padding_ratio, image_plan)
-    if getattr(sampler, "held", None):
-        held = (mask < 0) & validity
-        if 10 * np.count_nonzero(held) > np.count_nonzero(validity):
-            raise EmptyPatchError("Transformed crop exceeds ten percent validation contact")
-        validity &= mask >= 0
-        mask = np.maximum(mask, 0)
     if not np.any(validity):
         raise EmptyPatchError("Transform left no real supervised support")
     if return_validity and cfg.skip_empty_patches and not np.any(mask[validity] > 0):
@@ -563,7 +559,7 @@ def apply_augmentation(
             channel = int(rng.integers(0, image.shape[0]))
             image[channel] = 0
     if image_plan is None:
-        image[:, ~validity] = 0.0
+        image[:, ~(validity if image_support is None else image_support)] = 0.0
     result = np.ascontiguousarray(image.astype(np.float32, copy=False)), np.ascontiguousarray(mask.astype(np.int64))
     return (*result, np.ascontiguousarray(validity)) if return_validity else result
 

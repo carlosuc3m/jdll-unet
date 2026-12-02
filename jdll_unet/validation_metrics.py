@@ -14,7 +14,7 @@ import torch
 from .config import PostprocessingConfig
 from .errors import TrainingError
 from .losses import Logits, Target, compute_loss, primary_logits, resize_target_for_logits
-from .metrics import compute_metrics, instance_label_counts, instance_pq_statistics
+from .metrics import SemanticDice, compute_metrics, instance_label_counts, instance_pq_statistics
 from .postprocess import postprocess_instance
 
 
@@ -117,6 +117,7 @@ class ValidationAccumulator:
         self.samples = 0
         self.batches = 0
         self.instance_validation = instance_validation
+        self.semantic = SemanticDice() if task == "multiclass_semantic" else None
 
     @staticmethod
     def _support(target: Target, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -181,6 +182,11 @@ class ValidationAccumulator:
         valid, semantic = self._support(target, main)
         valid_count = float(valid.sum().item())
         foreground = float((valid & (semantic > 0)).sum().item())
+        if self.semantic is not None:
+            self.semantic.update(main, semantic, valid)
+            self.samples += main.shape[0]
+            self.batches += 1
+            return
         metrics = compute_metrics(self.task, main, target)
         for key, metric_value in metrics.items():
             if not math.isfinite(metric_value):
@@ -188,16 +194,11 @@ class ValidationAccumulator:
             count = valid_count if key == "boundary_loss" else foreground if key == "distance_mae" else main.shape[0]
             self.metric_sums[key] += metric_value * count
             self.metric_counts[key] += count
-        if self.task == "multiclass_semantic":
-            prediction = main.argmax(1, keepdim=True)
-            for cls in range(1, main.shape[1]):
-                self._hard(f"dice_class_{cls}", prediction == cls, semantic == cls, valid)
-        else:
-            self._hard("foreground" if self.task == "instance_friendly" else "binary",
-                       main[:, :1] >= 0, semantic > 0, valid)
-            if self.task == "instance_friendly":
-                assert isinstance(target, dict)
-                self._hard("boundary", main[:, 1:2] >= 0, target["boundary"] > 0, valid)
+        self._hard("foreground" if self.task == "instance_friendly" else "binary",
+                   main[:, :1] >= 0, semantic > 0, valid)
+        if self.task == "instance_friendly":
+            assert isinstance(target, dict)
+            self._hard("boundary", main[:, 1:2] >= 0, target["boundary"] > 0, valid)
         self.samples += main.shape[0]
         self.batches += 1
 
@@ -253,8 +254,8 @@ class ValidationAccumulator:
                 prefix = "foreground_" if key == "foreground" else ""
                 metrics[prefix + "dice"] = dice
                 metrics[prefix + "iou"] = float((intersection + 1e-6) / (union + 1e-6))
-        if self.task == "multiclass_semantic":
-            metrics["mean_dice"] = float(np.mean([value for key, value in metrics.items() if key.startswith("dice_class_")]))
+        if self.semantic is not None:
+            metrics.update(self.semantic.result())
         if not all(math.isfinite(value) for value in [*losses.values(), *metrics.values()]):
             raise TrainingError("Non-finite aggregated validation result")
         return losses, metrics

@@ -37,27 +37,40 @@ def binary_metrics(
     return {"dice": _safe_float(dice), "iou": _safe_float(iou)}
 
 
+class SemanticDice:
+    """Pool valid pixels across fields, scoring only classes represented in ground truth."""
+
+    def __init__(self):
+        self.counts = None
+
+    def update(self, logits, target, valid=None, prediction=None):
+        pred = logits.argmax(1) if prediction is None else prediction
+        target = target.reshape_as(pred)
+        if valid is not None:
+            mask = valid.reshape_as(pred).bool()
+            pred, target = pred[mask], target[mask]
+        classes = logits.shape[1]
+        truth = torch.bincount(target.flatten().long(), minlength=classes)
+        drawn = torch.bincount(pred.flatten().long(), minlength=classes)
+        hit = torch.bincount(target[pred == target].long(), minlength=classes)
+        counts = torch.stack((truth, drawn, hit)).detach().cpu().numpy()
+        self.counts = counts if self.counts is None else self.counts + counts
+
+    def result(self):
+        truth, drawn, hit = self.counts
+        included = np.flatnonzero(truth[1:]) + 1
+        scores = {f"dice_class_{i}": float((2*hit[i]+1e-6)/(truth[i]+drawn[i]+1e-6)) for i in included}
+        scores["mean_dice"] = float(np.mean(list(scores.values()))) if len(included) else float(not drawn[1:].any())
+        return scores
+
+
 def multiclass_metrics(
     logits: torch.Tensor, target: torch.Tensor, valid: torch.Tensor | None = None,
     *, prediction: torch.Tensor | None = None,
 ) -> dict[str, float]:
-    pred = torch.argmax(logits, dim=1) if prediction is None else prediction
-    classes = int(logits.shape[1])
-    result: dict[str, float] = {}
-    dices: list[float] = []
-    for cls in range(1, classes):
-        pred_cls = pred == cls
-        target_cls = target == cls
-        if valid is not None:
-            pred_cls &= valid[:, 0]
-            target_cls &= valid[:, 0]
-        intersection = (pred_cls & target_cls).sum().float()
-        denom = pred_cls.sum().float() + target_cls.sum().float()
-        dice = _safe_float((2 * intersection + 1e-6) / (denom + 1e-6))
-        result[f"dice_class_{cls}"] = dice
-        dices.append(dice)
-    result["mean_dice"] = float(np.mean(dices)) if dices else 1.0
-    return result
+    pooled = SemanticDice()
+    pooled.update(logits, target, valid, prediction)
+    return pooled.result()
 
 
 def instance_metrics(logits: torch.Tensor, target: dict[str, torch.Tensor],

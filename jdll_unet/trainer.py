@@ -54,7 +54,7 @@ from .geometry import load_domain_image, load_domain_mask
 from .image_reading import current_read_session, image_reading_session
 from .io import ImageMaskPair, normalize_image
 from .losses import compute_loss, primary_logits
-from .metrics import compute_metrics, primary_metric
+from .metrics import SemanticDice, compute_metrics, primary_metric
 from .model import build_unet
 from .planning import (
     resample_image_mask,
@@ -178,6 +178,7 @@ def _full_volume_validation(
     per_case: dict[str, float] = {}
     per_case_metrics: dict[str, dict[str, float]] = {}
     evaluated_centers: dict[str, list[int] | None] = {}
+    semantic = SemanticDice() if task == "multiclass_semantic" else None
     instance = (InstancePQAccumulator(postprocessing or PostprocessingConfig(), candidate_count, target_cache, check_cancel)
                 if task == "instance_friendly" else None)
     for pair in pairs:
@@ -208,6 +209,7 @@ def _full_volume_validation(
             [z + (pair.region[0][0] if pair.region else 0) for z in centers] if centers is not None else None
         )
         metrics = []
+        case_semantic = SemanticDice() if semantic is not None else None
         for z in centers if centers is not None else (None,):
             if check_cancel is not None:
                 check_cancel()
@@ -256,8 +258,12 @@ def _full_volume_validation(
             )
             assert isinstance(target, dict)
             tensors = {key: torch.from_numpy(value[None]) for key, value in target.items()}
-            metrics.append(compute_metrics(task, torch.from_numpy(logits[None]), tensors))
-        per_case_metrics[pair.stem] = _mean_dict(metrics)
+            if semantic is not None:
+                for accumulator in (case_semantic, semantic):
+                    accumulator.update(torch.from_numpy(logits[None]), tensors["semantic"], tensors.get("valid"))
+            else:
+                metrics.append(compute_metrics(task, torch.from_numpy(logits[None]), tensors))
+        per_case_metrics[pair.stem] = case_semantic.result() if case_semantic is not None else _mean_dict(metrics)
         per_case[pair.stem] = primary_metric(task, per_case_metrics[pair.stem])
     if instance is not None:
         reconstruction = instance.result()
@@ -268,7 +274,7 @@ def _full_volume_validation(
     if not per_case:
         raise DatasetError("Full validation has no eligible real targets")
     return {
-        "mean_dice": float(np.mean(list(per_case.values()))),
+        "mean_dice": semantic.result()["mean_dice"] if semantic is not None else float(np.mean(list(per_case.values()))),
         "per_case_dice": per_case,
         "per_case_metrics": per_case_metrics,
         "evaluated_centers": evaluated_centers,
@@ -1256,7 +1262,7 @@ def _train(
         train_dataset.augmentation.target_object_diameter_px = target_diameter
     train_dataset.semantic_scales = geometry.semantic_scales or {}
     stratified_validation = False
-    training_only = not val_pairs and geometry.windows is not None
+    training_only = not val_pairs
     val_dataset = make_dataset(
         train_pairs if training_only else val_pairs,
         detected_task,
@@ -1298,7 +1304,7 @@ def _train(
                                     else windows["val"], (), by_stem)
         else:
             val_dataset.use_windows(windows["tiles"], (), by_stem)
-    if volumetric and geometry.windows is None:
+    if volumetric and geometry.windows is None and not training_only:
         validation_data = PlannedValidationDataset(
             val_dataset, train_config.validation, microbatch_size, check_cancel=check_cancel, emit=emit_plan,
             path=output_dir / "validation_plan.json",
@@ -1684,6 +1690,7 @@ def _train(
                         train_config.validation.reconstruction_candidates, instance_target_cache, check_cancel)
                         if detected_task == "instance_friendly" else None)
             validated_samples = 0
+            semantic = SemanticDice() if detected_task == "multiclass_semantic" else None
             with torch.inference_mode():
                 for val_step, (images, target_batch) in enumerate(val_loader):
                     if geometry.windows is None and val_step >= train_config.validation.light_steps:
@@ -1713,6 +1720,8 @@ def _train(
                         instance.update_batch(logits, cpu_instances, [source.stem for source in sources],
                                               [("patch", index) for index in samples], cpu_validity)
                         validated_samples += images.shape[0]
+                    elif semantic is not None:
+                        semantic.update(primary_logits(logits), target_batch["semantic"], cpu_validity.to(device) if cpu_validity is not None else None)
                     else:
                         val_metrics.append(compute_metrics(detected_task, logits, target_batch))
             losses_mean = _mean_dict(val_losses)
@@ -1720,7 +1729,7 @@ def _train(
                 patch_reconstruction = instance.result()
                 metrics_mean = {"panoptic_quality": patch_reconstruction["panoptic_quality"]}
             else:
-                metrics_mean = _mean_dict(val_metrics)
+                metrics_mean = semantic.result() if semantic is not None else _mean_dict(val_metrics)
 
         epoch_record: dict[str, Any] = {
             "epoch": epoch,

@@ -692,6 +692,12 @@ def resolve_training_geometry(
                     raise DatasetError(
                         f"Validation contains unsupported classes {sorted(unknown)} absent from the training task; supply explicit class metadata"
                     )
+            unreviewed = [p for p in val if not any(p.plane_positive_counts) and p.mask.suffix.lower() in {".jroi",".jref"}]
+            if unreviewed:
+                val = [p for p in val if p not in unreviewed]
+                for p in unreviewed:
+                    emit("warning", message=f"Skipping empty ROI annotation in validation: {p.image.name}",
+                         reason="empty_roi_validation_source")
             for pair in val:
                 if not any(pair.plane_positive_counts):
                     emit(

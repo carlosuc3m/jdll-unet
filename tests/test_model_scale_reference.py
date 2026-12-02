@@ -24,3 +24,16 @@ def test_semantic_transfer(old,new,expected):
     def summary(v):
         return dict(unit="xy_box_area_px2",sources=3,p10=v[0],p50=v[1],p90=v[2])
     assert semantic_finetune_factor(summary(old),summary(new)) == pytest.approx(expected)
+
+
+def test_partial_validation_class_coverage_counts_empty_field_false_positives():
+    import torch
+    from jdll_unet.metrics import SemanticDice
+    scores = SemanticDice()
+    logits = torch.zeros(1,4,1,3)
+    logits[:,1] = 1
+    scores.update(logits, torch.ones((1,1,3),dtype=torch.long))
+    scores.update(logits, torch.zeros((1,1,3),dtype=torch.long))
+    result = scores.result()
+    assert result.keys() == {"dice_class_1","mean_dice"}
+    assert result["mean_dice"] == pytest.approx(2/3)

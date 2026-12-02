@@ -186,6 +186,9 @@ class JdllSegmentationDataset(Dataset):
 
     def use_windows(self, anchors, held, by_stem):
         self.windows = list(anchors)
+        self.defer_spatial = False
+        if held:
+            self.defer_photometric = False
         self.held_windows = held
         self.items = []
         self._source_items.clear()
