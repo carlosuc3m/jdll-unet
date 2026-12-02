@@ -95,7 +95,11 @@ def test_shared_source_repair_and_scale_are_consistent(tmp_path, monkeypatch, di
         assert report["repaired_components"] == 1
         assert report["sources"][0]["storage_dtype"] == "uint8"
         assert report["sources"][0]["storage_bytes"] == mask.size
-    assert disk_path is None or not disk_path.exists()
+    # A caller can keep a raw view beyond the session. It stays readable and
+    # the final view releases the session-owned file on Windows as well as POSIX.
+    assert np.unique(prepared).tolist() == [0, 7, 8]
+    del prepared
+    assert disk_path is None or not disk_path.parent.exists()
     assert pair.mask.read_bytes() == original_bytes
 
 
@@ -313,6 +317,22 @@ def test_atomic_source_replacement_releases_old_cache(tmp_path):
         np.testing.assert_array_equal(load_domain_mask(pair), mask)
         assert len(prep.records) == 1
         assert prep.ram_bytes == 0
+
+
+def test_worker_view_can_outlive_preparation(tmp_path):
+    pair = write_pair(tmp_path, disconnected_mask())
+    with image_reading_session() as session:
+        prep = AnnotationPreparation(AnnotationPreparationConfig(ram_cache_mb=0), cache_dir=tmp_path / "cache")
+        session.annotations = prep
+        prep.prepare([pair], "2d", lambda: None)
+        path = prep.analyze(pair).disk_path
+        worker = pickle.loads(pickle.dumps(prep))
+        view = worker.analyze(pair).labels[3:7, 3:7]
+    np.testing.assert_array_equal(view, 7)
+    worker.close()
+    np.testing.assert_array_equal(view, 7)
+    del view
+    assert not path.parent.exists()
 
 
 def test_cache_budget_applies_across_sources_and_policy_changes(tmp_path):

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import math
 import shutil
 import tempfile
+import weakref
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -128,6 +130,52 @@ class SourceAnalysis:
     geometry: dict[str, Any] = field(default_factory=dict)
 
 
+def _remove_empty_directory(directory: Path) -> None:
+    try:
+        directory.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
+
+
+def _finish_retired_mask(path: Path) -> None:
+    marker = path.with_suffix(".retired")
+    if marker.is_file():
+        try:
+            path.unlink(missing_ok=True)
+        except PermissionError:
+            return  # Another Windows worker still maps the file.
+        marker.unlink(missing_ok=True)
+        _remove_empty_directory(path.parent)
+
+
+def _map_repaired_mask(path: Path) -> np.memmap:
+    array = np.load(path, mmap_mode="r", allow_pickle=False)
+    # Views, including those in a spawned worker, can outlive the owner.
+    # Register on the actual mapping so all derived NumPy arrays remain safe.
+    cleanup = weakref.finalize(array._mmap, _finish_retired_mask, path)
+    cleanup.atexit = False
+    return array
+
+
+def _retire_mask(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        path.with_suffix(".retired").touch()
+        # Also covers the last reader exiting just before the marker was created.
+        _finish_retired_mask(path)
+
+
+def _close_mask_directory(directory: Path) -> None:
+    for path in directory.glob("*.npy"):
+        _retire_mask(path)
+    (directory / ".owner").unlink(missing_ok=True)
+    _remove_empty_directory(directory)
+
+
 class AnnotationPreparation:
     """Analyze original full sources once; expose repairs only for an instance task.
 
@@ -155,7 +203,8 @@ class AnnotationPreparation:
         self._label_sets: dict[tuple, tuple[int, ...]] = {}
         self.ram_bytes = 0
         self.instance_mode = False
-        self._directory: tempfile.TemporaryDirectory | None = None
+        self._directory: Path | None = None
+        self._cleanup: weakref.finalize | None = None
         self._warned: set[tuple] = set()
 
     def __getstate__(self) -> dict[str, Any]:
@@ -164,6 +213,7 @@ class AnnotationPreparation:
             **vars(self),
             "emit": None,
             "_directory": None,
+            "_cleanup": None,
             "records": {
                 key: replace(record, labels=None, owns_disk_file=False) if record.storage == "disk" else record
                 for key, record in self.records.items()
@@ -174,7 +224,7 @@ class AnnotationPreparation:
         self.__dict__.update(state)
         for record in self.records.values():
             if record.disk_path is not None:
-                record.labels = np.load(record.disk_path, mmap_mode="r", allow_pickle=False)
+                record.labels = _map_repaired_mask(record.disk_path)
 
     def _emit(self, event: str, **payload: Any) -> None:
         if self.emit is not None:
@@ -245,7 +295,7 @@ class AnnotationPreparation:
             self.ram_bytes -= record.labels.nbytes
         record.labels = None
         if record.disk_path is not None and record.owns_disk_file:
-            record.disk_path.unlink(missing_ok=True)
+            _retire_mask(record.disk_path)
         record.disk_path = None
         record.storage = None
 
@@ -324,8 +374,10 @@ class AnnotationPreparation:
             if self._directory is None:
                 if self.cache_dir is not None:
                     self.cache_dir.mkdir(parents=True, exist_ok=True)
-                self._directory = tempfile.TemporaryDirectory(prefix="jdll-annotations-", dir=self.cache_dir)
-            directory = Path(self._directory.name)
+                self._directory = Path(tempfile.mkdtemp(prefix="jdll-annotations-", dir=self.cache_dir))
+                self._cleanup = weakref.finalize(self, _close_mask_directory, self._directory)
+                (self._directory / ".owner").touch()
+            directory = self._directory
             required = storage_bytes + 4096 + int(self.config.disk_reserve_mb * 1024**2)
             if shutil.disk_usage(directory).free < required:
                 record.skipped_reason = "insufficient_cache_space"
@@ -334,7 +386,7 @@ class AnnotationPreparation:
             with tempfile.NamedTemporaryFile(dir=directory, suffix=".npy", delete=False) as stream:
                 path = Path(stream.name)
                 _write_compact_labels(stream.file, labels, dtype)
-            record.labels = np.load(path, mmap_mode="r", allow_pickle=False)
+            record.labels = _map_repaired_mask(path)
             record.disk_path, record.storage = path, "disk"
         except (OSError, MemoryError) as exc:
             if path is not None:
@@ -643,6 +695,7 @@ class AnnotationPreparation:
         self.records.clear()
         self.sources.clear()
         self._label_sets.clear()
-        if self._directory is not None:
-            self._directory.cleanup()
+        if self._cleanup is not None:
+            self._cleanup()
+            self._cleanup = None
             self._directory = None

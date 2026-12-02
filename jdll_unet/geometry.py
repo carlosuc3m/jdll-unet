@@ -171,15 +171,17 @@ class DomainReader:
         finally:
             _active_cache_plan.reset(token)
 
-    def _admit(self, key: tuple, array: np.ndarray) -> None:
+    def _admit(self, key: tuple, array: np.ndarray) -> np.ndarray:
         with self._cache_lock:
             fixed = self.source_cache
             if fixed and key[-1]=="image" and key[0] not in fixed.resident:
                 if not isinstance(array,np.memmap):
                     fixed.store_backing(key[0],array)
-                return
-            if key in self.cache or array.nbytes > self.max_bytes or self.max_bytes == 0:
-                return
+                return array
+            if key in self.cache:
+                return self.cache[key]
+            if array.nbytes > self.max_bytes or self.max_bytes == 0:
+                return array
             required = self.bytes + array.nbytes - self.max_bytes
             evict = []
             if required > 0:
@@ -198,19 +200,27 @@ class DomainReader:
                     if fixed and candidate[0] in fixed.resident:
                         continue
                     if plan is not None and priority(candidate, self.cache[candidate].nbytes) > incoming:
-                        return
+                        return array
                     evict.append(candidate)
                     required -= self.cache[candidate].nbytes
                 if required > 0:
-                    return
+                    return array
             # Do not partially evict useful sources when the incoming source is rejected.
             for candidate in evict:
                 self.bytes -= self.cache.pop(candidate).nbytes
+            if isinstance(array, np.memmap):
+                # The decoded RAM cache owns its pixels. Keeping the original
+                # mapping here prevents annotation editors replacing a TIFF on Windows.
+                try:
+                    array = np.array(array, copy=True)
+                except MemoryError:
+                    return array
             array.flags.writeable = False
             self.cache[key] = array
             self.bytes += array.nbytes
             if fixed:
                 fixed.trim(self.max_bytes-self.bytes)
+            return array
 
     def read(self, path: Path, *, role: str = "image", selection: tuple[slice, ...] | None = None) -> np.ndarray:
         from jdll_roi import indexed, open_index
@@ -240,8 +250,7 @@ class DomainReader:
             return self.session.region(path, selection, role=role,
                                        on_full_decode=lambda array: self._admit(key, array))
         array = self.session.pixels(path, role=role, memmap=True)
-        self._admit(key, array)
-        return array
+        return self._admit(key, array)
 
 
 def available_host_memory() -> int | None:

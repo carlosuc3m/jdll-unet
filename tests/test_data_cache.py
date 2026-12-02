@@ -39,9 +39,9 @@ def test_available_memory_respects_container_limit(monkeypatch):
     }
 
     def read(path, *args, **kwargs):
-        if str(path) not in values:
+        if path.as_posix() not in values:
             raise FileNotFoundError(path)
-        return values[str(path)]
+        return values[path.as_posix()]
 
     monkeypatch.setattr(Path, "read_text", read)
     assert geometry.available_host_memory() == 200 * 1024**2
@@ -90,19 +90,26 @@ def test_reader_evicts_least_recent_and_can_disable_cache(tmp_path):
     assert disabled.bytes == 0 and not disabled.cache
 
 
-def test_cached_crops_do_not_resolve_paths_and_detect_symlink_retarget(tmp_path, monkeypatch):
+@pytest.mark.parametrize("link_method", ["hardlink_to", "symlink_to"])
+def test_cached_crops_do_not_resolve_paths_and_detect_link_retarget(tmp_path, monkeypatch, link_method):
     paths = [tmp_path / f"source_{index}.tif" for index in range(2)]
     for index, path in enumerate(paths):
         tifffile.imwrite(path, np.full((8, 8), index, np.uint8))
     link = tmp_path / "linked.tif"
-    link.symlink_to(paths[0])
+    create_link = getattr(link, link_method)
+    try:
+        create_link(paths[0])
+    except OSError as error:
+        if link_method == "symlink_to" and getattr(error, "winerror", None) == 1314:
+            pytest.skip("This Windows account lacks the privilege to create symbolic links")
+        raise
     reader = DomainReader(max_bytes=256)
     reader.read(link)
     with monkeypatch.context() as patcher:
         patcher.setattr(Path, "resolve", Mock(side_effect=AssertionError("unexpected path resolution")))
         np.testing.assert_array_equal(reader.read(link, selection=(slice(2, 5), slice(1, 4))), 0)
     link.unlink()
-    link.symlink_to(paths[1])
+    create_link(paths[1])
     np.testing.assert_array_equal(reader.read(link), 1)
 
 
